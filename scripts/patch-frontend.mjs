@@ -1,10 +1,23 @@
+import { parse } from 'acorn';
+
+const macReleasesUrl = 'https://github.com/awdrgyj8/wuwa-tappo-mac/releases';
+
+function visitNodes(node, callback) {
+  if (!node || typeof node !== 'object') return;
+  callback(node);
+  for (const value of Object.values(node)) {
+    if (Array.isArray(value)) value.forEach(child => visitNodes(child, callback));
+    else if (value && typeof value === 'object') visitNodes(value, callback);
+  }
+}
+
 export function patchSessionBarriers(source, expectedWrappers = 2) {
   let changes = 0;
   const patched = source.replace(
     /async function (invoke(?:\$\d+)?)\(e,t=\{\},n\)\{return window\.__TAURI_INTERNALS__\.invoke\(e,t,n\)\}/g,
     (_, name) => {
       changes += 1;
-      return `async function ${name}(e,t={},n){if(e==="open_login_window"||e==="open_panel_window"||e==="plugin:event|emit"&&(t.event==="cat-auth-login-success"||t.event==="cat-auth-logout"))await window.__WUWATAPPO_SESSION__?.flush();return window.__TAURI_INTERNALS__.invoke(e,t,n)}`;
+      return `async function ${name}(e,t={},n){if(e==="open_login_window"||e==="open_panel_window"||e==="reset_local_data"||e==="plugin:event|emit"&&(t.event==="cat-auth-login-success"||t.event==="cat-auth-logout"))await window.__WUWATAPPO_SESSION__?.flush();return window.__TAURI_INTERNALS__.invoke(e,t,n)}`;
     },
   );
   if (changes !== expectedWrappers) throw new Error(`Expected ${expectedWrappers} original Tauri invoke wrappers, found ${changes}. Reconcile the app version before building.`);
@@ -34,32 +47,61 @@ export function patchDomesticSdkUrls(source) {
   return patched;
 }
 
-// The official CN SDK loader and the helper declared right after it. Minified names change with
-// every official build, so the loader is recognised by its shape instead.
 export function domesticLoginLoader(source) {
-  const starts = [...source.matchAll(/async function ([$\w]+)\(e=!1\)\{if\(([$\w]+)\)return \2;if\(!e&&[$\w]+\(\)\)try\{return [$\w]+\(\),!0\}/g)];
-  const next = starts.length === 1 ? /\}\s*async function ([$\w]+)\(\)\{/.exec(source.slice(starts[0].index)) : null;
-  if (!next) throw new Error('Original CN SDK reload function changed; reconcile the login reload patch before building.');
-  const offset = starts[0].index;
-  return { name: starts[0][1], next: next[1], offset, limit: offset + next.index + 1 };
+  const tree = parse(source, { sourceType: 'module', ecmaVersion: 'latest' });
+  const loaders = tree.body.filter(node => node.type === 'FunctionDeclaration' &&
+    /\.dataset\.kuroSdkRetry="true"/.test(source.slice(node.start, node.end)));
+  const loader = loaders[0];
+  const force = loader?.params[0];
+  if (loaders.length !== 1 || !loader.async || loader.params.length !== 1 ||
+      force?.type !== 'AssignmentPattern' || force.left.type !== 'Identifier' ||
+      source.slice(force.right.start, force.right.end) !== '!1') {
+    throw new Error('Original CN SDK reload function changed; reconcile the login reload patch before building.');
+  }
+  return loader;
 }
 
 export function patchDomesticLoginReload(source) {
-  const insertion = ',document.head.appendChild(t),r=window.setTimeout(';
-  const { offset, limit } = domesticLoginLoader(source);
-  const loader = source.slice(offset, limit);
-  if (!loader.includes('t.dataset.kuroSdkRetry="true"') || loader.split(insertion).length !== 2) {
+  const loader = domesticLoginLoader(source);
+  const body = source.slice(loader.start, loader.end);
+  const insertions = [...body.matchAll(/([$\w]+)\.dataset\.kuroSdkRetry="true"|,document\.head\.appendChild\(([$\w]+)\),[$\w]+=window\.setTimeout\(/g)];
+  if (insertions.length !== 2 || !insertions[0][1] || insertions[0][1] !== insertions[1][2]) {
     throw new Error('Original CN SDK script insertion changed; reconcile the login reload patch before building.');
   }
-  const replacement = ',e&&([...document.scripts].filter(s=>s.src===t.src).forEach(s=>s.remove()),document.getElementById("KrSDK")?.remove())' + insertion;
-  return source.slice(0, offset) + loader.replace(insertion, replacement) + source.slice(limit);
+  const script = insertions[1][2], offset = loader.start + insertions[1].index;
+  const cleanup = `,${loader.params[0].left.name}&&([...document.scripts].filter(__macScript=>__macScript.src===${script}.src).forEach(__macScript=>__macScript.remove()),document.getElementById("KrSDK")?.remove())`;
+  return source.slice(0, offset) + cleanup + source.slice(offset);
 }
 
-export function patchMacUpdateFeedback(source) {
-  const pattern = /if\(([$\w]+)\.kind==="error"\)\{([^{}]*?)([$\w]+)\.value=([$\w]+)\("setting_version_check_failed"\);return\}/g;
-  const matches = [...source.matchAll(pattern)];
-  if (matches.length !== 1) throw new Error('Original update feedback changed; reconcile the Mac update message before building.');
-  return source.replace(pattern, (_, error, before, target, translate) => `if(${error}.kind==="error"){${before}${target}.value=${error}.message||${translate}("setting_version_check_failed");return}`);
+export function patchMacReleasesButton(source) {
+  const nodes = [];
+  visitNodes(parse(source, { sourceType: 'module', ecmaVersion: 'latest' }), node => nodes.push(node));
+  const property = (node, name) => node?.type === 'ObjectExpression'
+    ? node.properties.find(prop => prop.key?.name === name)?.value : undefined;
+  const buttons = nodes.filter(node => node.type === 'CallExpression' && node.arguments[0]?.value === 'button'
+    && property(node.arguments[1], 'class')?.value === 'setting-btn btn-check-update');
+  const changed = () => new Error('Original update button changed; reconcile the Mac Releases action before building.');
+  if (buttons.length !== 1) throw changed();
+  const [, props, label] = buttons[0].arguments;
+  const disabled = property(props, 'disabled'), click = property(props, 'onClick');
+  const busy = disabled?.right;
+  const handler = click?.arguments?.[0];
+  if (disabled?.operator !== '||' || disabled.left.operator !== '!' || busy?.type !== 'MemberExpression'
+    || busy.object.type !== 'Identifier' || busy.property.name !== 'value' || handler?.type !== 'Identifier'
+    || !label || !source.slice(label.start, label.end).includes('"setting_version_check_btn"')) throw changed();
+  const handlers = nodes.filter(node => node.type === 'FunctionDeclaration' && node.id.name === handler.name
+    && source.slice(node.start, node.end).includes('"setting_version_checking"'));
+  if (handlers.length !== 1 || !handlers[0].async) throw changed();
+  const body = handlers[0].body;
+  const status = source.slice(body.start, body.end).match(/([$\w]+)\.value=[$\w]+\("setting_version_checking"\)/)?.[1];
+  if (!status) throw changed();
+  const flag = `${busy.object.name}.value`, url = JSON.stringify(macReleasesUrl);
+  const open = `{if(${flag})return;${flag}=!0;${status}.value="";try{await window.__TAURI_INTERNALS__.invoke("plugin:opener|open_url",{url:${url}})}catch(error){console.warn("[macOS] Could not open GitHub Releases",error);${status}.value=${url}}finally{${flag}=!1}}`;
+  const edits = [[disabled, flag], [label, '"GitHub Releases"'], [body, open]];
+  for (const [node, replacement] of edits.sort(([a], [b]) => b.start - a.start)) {
+    source = source.slice(0, node.start) + replacement + source.slice(node.end);
+  }
+  return source;
 }
 
 export function patchMacShortcutLabels(source) {
@@ -68,16 +110,16 @@ export function patchMacShortcutLabels(source) {
   return source.replace(original, original.replace('[1,"Alt"]', '[1,"Option"]').replace('[8,"Win"]', '[8,"Cmd"]'));
 }
 
-export function patchMacUpdater(source, region = 'CN') {
-  const resolver = 'async function resolveUpdaterLatestJsonUrl(){const e=resolveUpdaterLatestHostJsonUrl();if(!e)return null;';
-  const missingHost = region === 'GLOBAL' ? '官方設定缺少更新資源位址' : '官方配置缺少更新资源地址';
-  const recovery = `async function resolveUpdaterLatestJsonUrl(){let e=resolveUpdaterLatestHostJsonUrl();if(!e){const config=unwrapApiData(await activityInfo());const host=typeof config?.assets_host==="string"?config.assets_host.trim():"";if(!host||host===LOCAL_ROLE_ASSETS_HOST)throw new Error("${missingHost}");setUpdaterAssetsHost(host,{triggerSilentCheck:!1});e=resolveUpdaterLatestHostJsonUrl()}`;
-  const failure = 'if(logDiagnostic("UPDATE","check_failed",{stage:"check",reason_code:diagnosticErrorCode(t),fallback:e?.interactive?"report_error":"treat_as_latest"},"warn"),e?.interactive)return{kind:"error",message:n};try{const s=await getVersion();return console.warn("[updater] check skipped (treat as latest)",t),{kind:"none",currentVersion:s}}catch{return{kind:"error",message:n}}';
-  const report = 'return logDiagnostic("UPDATE","check_failed",{stage:"check",reason_code:diagnosticErrorCode(t),fallback:"report_error"},"warn"),{kind:"error",message:n}';
-  for (const original of [resolver, failure]) {
-    if (source.split(original).length !== 2) throw new Error('Original updater flow changed; reconcile the Mac update path before building.');
-  }
-  return source.replace(resolver, recovery).replace(failure, report);
+export function patchMacUpdater(source) {
+  const guard = /function isAppUpdaterEnabled\(\)\{if\(!isTauriRuntime\(\)\)return!1;const ([$\w]+)="true"\.toLowerCase\(\);return \1!=="false"&&\1!=="0"\}/g;
+  if ([...source.matchAll(guard)].length !== 1) throw new Error('Original updater guard changed; reconcile the Mac update path before building.');
+  return source.replace(guard, 'function isAppUpdaterEnabled(){return!1}');
+}
+
+export function patchActivityConfigConcurrency(source) {
+  const endpoint = /function activityInfo\(\)\{const ([$\w]+)=\{loading:!1,reload:!0\};return jsonpClient\.get\("api\/common\/activity-config",\{\},\1\)\}/g;
+  if ([...source.matchAll(endpoint)].length !== 1) throw new Error('Original activity-config request changed; reconcile Mac startup before building.');
+  return source.replace(endpoint, 'let __wuwatappoActivityConfigPending;function activityInfo(){return __wuwatappoActivityConfigPending??=jsonpClient.get("api/common/activity-config",{},{loading:!1,reload:!0}).finally(()=>{__wuwatappoActivityConfigPending=void 0})}');
 }
 
 export function patchMacAbout(source, region = 'CN') {
@@ -107,10 +149,10 @@ export function prepareBootstrap(html, profile) {
     replacements.push(
       ['<html lang="zh-CN">', '<html lang="zh-Hant">'],
       ['<h1>Wuwa Tappo · 国服</h1>', '<h1>Wuwa Tappo · 國際服</h1>'],
-      ['<p id="status">仅本次会话：登录信息只保存在内存，退出后清除。\n记住登录：使用 macOS 钥匙串，需要系统授权。</p>',
-        '<p id="status">僅限本次：登入資訊只保存在記憶體，結束後清除。\n記住登入：使用 macOS 鑰匙圈，需要系統授權。</p>'],
-      ['<button id="quit">退出</button><button id="keychain">记住登录</button><button id="memory">仅本次会话</button>',
-        '<button id="quit">結束</button><button id="keychain">記住登入</button><button id="memory">僅限本次</button>'],
+      ['<p id="status">记住登录：通过 macOS 钥匙串保存登录信息，下次打开可恢复未过期的会话。\n仅本次会话：关闭应用后不会恢复本次登录。</p>',
+        '<p id="status">記住登入：透過 macOS 鑰匙圈保存登入資訊，下次開啟時可恢復未過期的登入工作階段。\n僅限本次：關閉 App 後不會恢復這次的登入。</p>'],
+      ['<button id="quit">退出</button><button id="memory">仅本次会话</button><button id="keychain">记住登录</button>',
+        '<button id="quit">結束</button><button id="memory">僅限本次</button><button id="keychain">記住登入</button>'],
     );
   } else replacements.push(['<h1>Wuwa Tappo · 国服</h1>', `<h1>Wuwa Tappo · ${profile.label}</h1>`]);
   for (const [original, replacement] of replacements) {
@@ -132,15 +174,7 @@ export function patchGlobalAuthListener(source) {
 export function patchMacLayoutBarriers(source) {
   const tree = parse(source, { sourceType: 'module', ecmaVersion: 'latest' });
   const targets = [];
-  function visit(node, callback) {
-    if (!node || typeof node !== 'object') return;
-    callback(node);
-    for (const value of Object.values(node)) {
-      if (Array.isArray(value)) value.forEach(child => visit(child, callback));
-      else if (value && typeof value === 'object') visit(value, callback);
-    }
-  }
-  visit(tree, node => {
+  visitNodes(tree, node => {
     if (node.type !== 'FunctionDeclaration') return;
     const content = source.slice(node.start, node.end);
     if (content.includes('[taskbar-insets] desktop state refresh failed')
@@ -150,7 +184,7 @@ export function patchMacLayoutBarriers(source) {
   const frames = [];
   for (const target of targets) {
     const matches = [];
-    visit(target.body, node => {
+    visitNodes(target.body, node => {
       if (node.type === 'AwaitExpression' && node.argument.type === 'NewExpression'
         && node.argument.callee.type === 'Identifier' && node.argument.callee.name === 'Promise'
         && source.slice(node.argument.start, node.argument.end).includes('requestAnimationFrame')) matches.push(node);
@@ -210,9 +244,10 @@ export function patchMacAutoChest(source) {
   if (handlers.length !== 1) throw new Error(changed);
   const [{ node, block }] = handlers;
   const content = source.slice(node.start, node.end);
-  const head = /^async function ([$\w]+)\(([$\w]+)\)\{if\(([$\w]+)\(\)\)\{[$\w]+\([$\w]+\("update_force_lock_hint"\)\);return\}if\(([$\w]+)\.value\|\|([$\w]+)\.value\)return;/.exec(content);
+  // Official 1.0.5 added "disable pointer monitoring", which also turns chest claiming off.
+  const head = /^async function ([$\w]+)\(([$\w]+)\)\{(?:if\(([$\w]+)\.value\)return;)?if\(([$\w]+)\(\)\)\{[$\w]+\([$\w]+\("update_force_lock_hint"\)\);return\}if\(([$\w]+)\.value\|\|([$\w]+)\.value\)return;/.exec(content);
   if (!head) throw new Error(changed);
-  const [, handler, place, locked, busy, disabled] = head;
+  const [, handler, place, pointerOff, locked, busy, disabled] = head;
   const p = escapeRegExp(place);
   const gate = new RegExp(`if\\(!\\(${p}==="left"\\?([$\\w]+)\\.value:([$\\w]+)\\.value\\)\\)return;if\\(!([$\\w]+)\\.isLoggedIn\\)`).exec(content);
   if (!gate) throw new Error(changed);
@@ -230,11 +265,11 @@ export function patchMacAutoChest(source) {
   if (!leftWait || !rightWait) throw new Error(changed);
   const local = declaredNames(block.body);
   const module = declaredNames(tree.body);
-  if (![busy, disabled, left, right, leftWait, rightWait].every(name => local.has(name))
+  if (![busy, disabled, left, right, leftWait, rightWait, ...(pointerOff ? [pointerOff] : [])].every(name => local.has(name))
     || ![locked, store, minimum].every(name => module.has(name) && !local.has(name))) throw new Error(changed);
   const controller = 'window.__WUWATAPPO_AUTO_CHEST__';
   const claimed = `${controller}?.claimed(${place},${result}.data,${result}.assetType,${result}.assetName),`;
-  const attach = `${controller}?.attach({open:${handler},snapshot:()=>({loggedIn:!!${store}.isLoggedIn,account:String(${store}.userInfo?.id??""),locked:!!${locked}(),busy:!!${busy}.value,disabled:!!${disabled}.value,left:!!${left}.value,right:!!${right}.value,leftWait:Number(${leftWait}.value)||0,rightWait:Number(${rightWait}.value)||0,clicks:Number(${store}.totalClickCount)||0,minimum:${minimum}})});`;
+  const attach = `${controller}?.attach({open:${handler},snapshot:()=>({loggedIn:!!${store}.isLoggedIn,account:String(${store}.userInfo?.id??""),locked:!!${locked}(),pointerOff:${pointerOff ? `!!${pointerOff}.value` : '!1'},busy:!!${busy}.value,disabled:!!${disabled}.value,left:!!${left}.value,right:!!${right}.value,leftWait:Number(${leftWait}.value)||0,rightWait:Number(${rightWait}.value)||0,clicks:Number(${store}.totalClickCount)||0,minimum:${minimum}})});`;
   const reward = node.start + rewards[0].index;
   return source.slice(0, reward) + claimed + source.slice(reward, node.end) + attach + source.slice(node.end);
 }
@@ -294,4 +329,3 @@ export function patchMacAutoChestNames(source) {
   }
   return `${source}\n;window.__WUWATAPPO_AUTO_CHEST__?.useAssetNames(resolveAssetDisplayName);\n`;
 }
-import { parse } from 'acorn';

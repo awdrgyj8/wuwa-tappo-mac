@@ -47,7 +47,7 @@ fn startup_status(app: &tauri::AppHandle) -> Value {
     let message=error.unwrap_or_else(||match (loading,mode) {
         (true,Some(startup::SessionMode::Keychain))=>region.text("正在读取登录信息…\n请在 macOS 的钥匙串提示中自行处理授权。","正在讀取登入資訊…\n請在 macOS 的鑰匙圈提示中自行處理授權。").into(),
         (true,_)=>region.text("正在启动，仅本次会话保存登录信息…","正在啟動，登入資訊只保存於本次使用期間…").into(),
-        _=>region.text("仅本次会话：登录信息只保存在内存，退出后清除。\n记住登录：使用 macOS 钥匙串，需要系统授权。","僅限本次：登入資訊只保存在記憶體，結束後清除。\n記住登入：使用 macOS 鑰匙圈，需要系統授權。").into(),
+        _=>region.text("记住登录：通过 macOS 钥匙串保存登录信息，下次打开可恢复未过期的会话。\n仅本次会话：关闭应用后不会恢复本次登录。","記住登入：透過 macOS 鑰匙圈保存登入資訊，下次開啟時可恢復未過期的登入工作階段。\n僅限本次：關閉 App 後不會恢復這次的登入。").into(),
     });
     serde_json::json!({"loading":loading,"message":message,"mode":mode})
 }
@@ -167,6 +167,7 @@ const SYSTEM_COMMANDS: &[&str] = &[
     "get_track_os_info",
     "get_boot_diagnostics",
     "check_app_update",
+    "run_network_diagnostics",
     "is_devtools_hotkeys_build",
     "is_internal_testing_build",
     "is_elevated_autostart_enabled",
@@ -259,6 +260,8 @@ fn handle(invoke: Invoke) -> bool {
         storage::load_cumulative_click_count,
         storage::save_cumulative_click_count,
         preferences::save_preference,
+        storage::load_reset_click_archive,
+        storage::reset_local_data,
         input::get_input_status,
         input::request_input_access,
         input::resume_input_monitor,
@@ -340,7 +343,7 @@ pub fn run() {
             let explicit_memory = std::env::args().any(|arg| arg == "--session-only");
             let choose = std::env::args().any(|arg| arg == "--choose-session");
             if explicit_memory {
-                begin_session(handle, startup::SessionMode::Memory, true)?;
+                begin_session(handle, startup::SessionMode::Memory, false)?;
             } else if !choose {
                 match startup::load_mode(
                     &app.path().app_config_dir()?.join("session-mode.json"),

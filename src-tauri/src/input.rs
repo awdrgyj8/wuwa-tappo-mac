@@ -624,6 +624,7 @@ enum MouseTarget {
 
 #[derive(Default)]
 struct MouseRouting {
+    main_hover: bool,
     pressed: BTreeMap<&'static str, MouseTarget>,
 }
 
@@ -736,6 +737,13 @@ impl MoveThrottle {
         Some(position)
     }
 
+    /// The cursor left main-owned content: a queued position must not arrive after
+    /// the leave, and the next position on return is delivered at once.
+    fn leave(&mut self) {
+        self.pending = None;
+        self.delivered = None;
+    }
+
     /// Records the position a button carries; returns whether it must be sent.
     fn lead_button(&mut self, position: MousePosition, pace: MovePace, now: Instant) -> bool {
         self.pending = None;
@@ -754,6 +762,7 @@ enum RoutedInput {
         pressed: bool,
     },
     Move(MousePosition),
+    Leave,
     Button {
         position: MousePosition,
         button: MouseButton,
@@ -771,8 +780,9 @@ fn route_event(
             let point = physical_mouse_point(point, state);
             let over_auxiliary = over_auxiliary_window(point, state)?;
             if !routing.movement(over_auxiliary) {
-                return Ok(None);
+                return Ok(std::mem::take(&mut routing.main_hover).then_some(RoutedInput::Leave));
             }
+            routing.main_hover = true;
             Ok(Some(RoutedInput::Move(resolve_mouse_position(
                 point, state,
             )?)))
@@ -795,6 +805,7 @@ fn route_event(
                 return Ok(None);
             }
             let position = resolve_mouse_position(point, state)?;
+            routing.main_hover = true;
             Ok(Some(RoutedInput::Button {
                 position,
                 button: MouseButton {
@@ -860,6 +871,11 @@ fn deliver(
         RoutedInput::Move(position) => {
             moves.queue(position, move_pace(&position, routing, state)?);
             Ok(())
+        }
+        RoutedInput::Leave => {
+            moves.leave();
+            app.emit("mouse-leave", ())
+                .map_err(|error| error.to_string())
         }
         RoutedInput::Button { position, button } => {
             // Keep global cursor state current before the main-owned button event,
@@ -1201,6 +1217,21 @@ mod tests {
     }
 
     #[test]
+    fn leaving_drops_the_queued_move_and_returning_is_delivered_at_once() {
+        let start = Instant::now();
+        let mut moves = MoveThrottle::default();
+        moves.queue(at(100.0, 50.0), MovePace::Near);
+        assert!(moves.take_due(start).is_some());
+        moves.queue(at(110.0, 50.0), MovePace::Near);
+        // No stale position may follow the mouse-leave event.
+        moves.leave();
+        assert_eq!(moves.due_at(start), None);
+        // Back at the last delivered point is still news after a leave.
+        moves.queue(at(100.0, 50.0), MovePace::Near);
+        assert_eq!(moves.take_due(start), Some(at(100.0, 50.0)));
+    }
+
+    #[test]
     fn drags_follow_display_rate_and_buttons_flush_without_duplicates() {
         let start = Instant::now();
         let mut moves = MoveThrottle::default();
@@ -1481,13 +1512,13 @@ mod tests {
             })
         ));
         assert!(routing.pressed.is_empty());
-        assert!(route_event(
+        let mut over_panel = || route_event(
             NativeInput::Move(Point { x: 150.0, y: 50.0 }),
             &mut routing,
-            &state
-        )
-        .unwrap()
-        .is_none());
+            &state,
+        ).unwrap();
+        assert!(matches!(over_panel(), Some(RoutedInput::Leave)));
+        assert!(over_panel().is_none());
     }
 
     #[test]
