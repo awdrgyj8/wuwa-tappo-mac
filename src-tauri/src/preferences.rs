@@ -8,7 +8,7 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Mutex,
     },
 };
@@ -35,6 +35,9 @@ struct PreferenceFile {
 pub struct PreferenceStore {
     path: PathBuf,
     values: Mutex<BTreeMap<String, String>>,
+    /// Set by the official local data reset. The app restarts with defaults, so saves
+    /// from the closing WebView must not write the old settings back.
+    reset: AtomicBool,
 }
 
 fn allowed(key: &str, value: &str) -> bool {
@@ -61,6 +64,7 @@ impl PreferenceStore {
         Self {
             path,
             values: Mutex::new(values),
+            reset: AtomicBool::new(false),
         }
     }
 
@@ -85,6 +89,9 @@ impl PreferenceStore {
             .values
             .lock()
             .map_err(|_| "preference_store_poisoned")?;
+        if self.reset.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let changed = match value {
             Some(value) if values.get(key) == Some(&value) => false,
             Some(value) => {
@@ -97,6 +104,22 @@ impl PreferenceStore {
             return Ok(());
         }
         write(&self.path, &values)
+    }
+
+    /// Forgets every saved setting until the app restarts, so the official reset is
+    /// not undone by restoring this copy into the cleared WebView.
+    pub fn reset_for_restart(&self) -> Result<(), String> {
+        let mut values = self
+            .values
+            .lock()
+            .map_err(|_| "preference_store_poisoned")?;
+        self.reset.store(true, Ordering::Release);
+        values.clear();
+        match fs::remove_file(&self.path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("preference_reset_failed: {error}")),
+        }
     }
 }
 
@@ -200,6 +223,28 @@ mod tests {
         let modified = fs::metadata(&path).unwrap().modified().unwrap();
         store.save("wuwatappo-locale", Some("zh-tw".into())).unwrap();
         assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_local_data_reset_removes_settings_and_ignores_late_saves() {
+        let path = directory("reset").join("preferences.json");
+        let store = PreferenceStore::open(path.clone());
+        store
+            .save("wuwatappo-settings", Some("{\"petScale\":125}".into()))
+            .unwrap();
+        assert!(path.exists());
+        store.reset_for_restart().unwrap();
+        assert!(!path.exists());
+        // The closing WebView may still flush its settings before the restart.
+        store
+            .save("wuwatappo-settings", Some("{\"petScale\":125}".into()))
+            .unwrap();
+        assert!(!path.exists());
+        assert!(!store.initialization_script().contains("petScale"));
+        store.reset_for_restart().unwrap();
+        let reopened = PreferenceStore::open(path.clone());
+        assert!(reopened.initialization_script().contains("freeze({})"));
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 

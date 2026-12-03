@@ -1,12 +1,12 @@
 {
   "schemaVersion": 1,
   "region": "GLOBAL",
-  "version": "1.0.4",
-  "manifestUrl": "https://wutheringwaves-wuwatappo.kurogames-global.com/app/version-json/latest-global.json?t=1793876749",
+  "version": "1.0.6",
+  "manifestUrl": "https://wutheringwaves-wuwatappo.kurogames-global.com/app/version-json/latest-global.json?t=1796093297",
   "installer": {
-    "url": "https://wutheringwaves-wuwatappo.kurogames-global.com/app/bcea8e4b-6805-407e-af8d-a45a26bc3727/WuwaTappo-global_1.0.4_x64-setup.exe",
-    "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSSnV4aU5ob1MxTGExeVdtek1DZ0hWVDBRN21zWEY5d01QbzA0UXErMEU2N2pHS2M5bUU4UzFHbXFUK0lxd055dXRUOEt6ZUM0bGdubHZOdjRrcnNqSzgvMExtM3dScFF3PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzkzODc1Mzg0CWZpbGU6V3V3YVRhcHBvLWdsb2JhbF8xLjAuNF94NjQtc2V0dXAuZXhlCnpQMVFuWXdYYXdUZmhudWJoejZSZ1pPYjRPc3ljYUN1blI1R2ZRQ2hNd1ZvdDdXU2RZeFRpV0h3UzZKY3ZQWWtDOW5UYWpvMThRZC85VmpxY1NMaERRPT0K",
-    "sha256": "674d4932c1fa1818406246669d2ab4027a8f70dbca6f365755b23210678d7ff5",
-    "size": 201766624
+    "url": "https://wutheringwaves-wuwatappo.kurogames-global.com/app/913ef0c2-3449-4d82-89cd-cd345f3e749b/WuwaTappo-global_1.0.6_x64-setup.exe",
+    "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSSnV4aU5ob1MxTFlzOWN6VG1nQ0w1aGk3ZWQ3b2RqUndvcmFzczFSYWVJYStKd0tvTGNaRm1ETHgzRDhkekZLZkhPOGM0TU5ZVkU5WXk0ejljdzVpcGR2ZmU1WllvdWdjPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MDMwMjk0CWZpbGU6V3V3YVRhcHBvLWdsb2JhbF8xLjAuNl94NjQtc2V0dXAuZXhlCnlmNlZRY1JGWmwyQ1FyVFR5THZJNkFhd1BOOVl2b2lYZ28xTExSamhwMzRYNVZTNFZIRGFHQ3JiWC9aWWc0VTNXV2xVZ0xqenZQZXR1QjdzUXRzdUFBPT0K",
+    "sha256": "ed5ea0871b1fca6cc86d41d7fe7e1e85fc7083cb937873669d212754e65ad72c",
+    "size": 202111712
   }
 }

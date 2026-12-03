@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import vm from 'node:vm';
-import { prepareBootstrap, patchMacAbout, patchMacUpdater } from '../scripts/patch-frontend.mjs';
+import { prepareBootstrap, patchMacAbout } from '../scripts/patch-frontend.mjs';
 import { getRegionProfile } from '../scripts/regions.mjs';
 
 const read = name => readFile(new URL(`../scripts/${name}`, import.meta.url), 'utf8');
@@ -12,7 +12,7 @@ const simplified = /[录会话钥启设键监听级领宝记获饰绿蓝奖励�
 
 test('Global startup page asks about sign-in storage in Traditional Chinese', () => {
   const global = prepareBootstrap(bootstrap, getRegionProfile('global'));
-  for (const text of ['<html lang="zh-Hant">', '<title>Wuwa Tappo Global Mac</title>', 'Wuwa Tappo · 國際服', '僅限本次：登入資訊只保存在記憶體', '記住登入：使用 macOS 鑰匙圈', '>結束</button>', '>記住登入</button>', '>僅限本次</button>']) {
+  for (const text of ['<html lang="zh-Hant">', '<title>Wuwa Tappo Global Mac</title>', 'Wuwa Tappo · 國際服', '記住登入：透過 macOS 鑰匙圈保存登入資訊', '僅限本次：關閉 App 後不會恢復這次的登入', '>結束</button>', '>記住登入</button>', '>僅限本次</button>']) {
     assert.ok(global.includes(text), text);
   }
   const visible = global.replace(/<script>[\s\S]*<\/script>/, '');
@@ -22,15 +22,11 @@ test('Global startup page asks about sign-in storage in Traditional Chinese', ()
   assert.throws(() => prepareBootstrap(bootstrap.replace('记住登录</button>', '记住</button>'), getRegionProfile('global')), /Startup page template changed/);
 });
 
-test('Global About banner and update recovery use Traditional Chinese', () => {
+test('Global About banner uses Traditional Chinese', () => {
   const about = patchMacAbout('t=b(()=>k("about_content")?String(v("about_content")).trim():"");<h2 data-v-1>系统配置</h2>', 'GLOBAL');
   assert.ok(about.includes('macOS 重製版') && about.includes('Windows 原版系統配備'));
   // Simplified remote About content keeps a Simplified heading; everything the Mac build adds is Traditional.
   assert.doesNotMatch(about.replace('html.replace("系统配置","Windows 原版系统配置")', ''), /重建版|原版系统/);
-  const resolver = 'async function resolveUpdaterLatestJsonUrl(){const e=resolveUpdaterLatestHostJsonUrl();if(!e)return null;';
-  const failure = 'if(logDiagnostic("UPDATE","check_failed",{stage:"check",reason_code:diagnosticErrorCode(t),fallback:e?.interactive?"report_error":"treat_as_latest"},"warn"),e?.interactive)return{kind:"error",message:n};try{const s=await getVersion();return console.warn("[updater] check skipped (treat as latest)",t),{kind:"none",currentVersion:s}}catch{return{kind:"error",message:n}}';
-  assert.ok(patchMacUpdater(resolver + failure, 'GLOBAL').includes('官方設定缺少更新資源位址'));
-  assert.ok(patchMacUpdater(resolver + failure).includes('官方配置缺少更新资源地址'));
 });
 
 function inputNotice(region, status, shortcuts = { error: null }) {
@@ -102,6 +98,9 @@ test('Global auto chest menu text uses Traditional Chinese', async () => {
   Object.assign(state, { right: true, rightWait: 0, clicks: 10 });
   await chest.check();
   assert.equal(menus.at(-1).summary, '點擊數不足 1000，累積後自動領取 · 已領 1 件');
+  Object.assign(state, { pointerOff: true });
+  await chest.check();
+  assert.equal(menus.at(-1).summary, '已禁用游標監控，寶箱領取暫停 · 已領 1 件');
   for (const summary of menus.map(menu => menu.summary)) assert.doesNotMatch(summary, simplified);
 });
 

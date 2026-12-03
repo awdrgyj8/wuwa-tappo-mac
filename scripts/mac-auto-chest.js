@@ -81,6 +81,8 @@
     if (!state.enabled) return { key: 'paused', text: T('自动领取已暂停', '自動領取已暫停') };
     if (!account) return { key: 'logged_out', text: T('登录后才会自动领取宝箱', '登入後才會自動領取寶箱') };
     if (current.locked) return { key: 'update_locked', text: T('需要先更新应用', '需要先更新 App') };
+    // The official "disable pointer monitoring" setting also disables chest claiming.
+    if (current.pointerOff) return { key: 'pointer_off', text: T('已禁用指针监控，宝箱领取暂停', '已禁用游標監控，寶箱領取暫停') };
     if (current.busy) return null;
     if (current.disabled) return { key: 'syncing', text: T('宝箱同步中，完成后自动领取', '寶箱同步中，完成後自動領取') };
     const ready = PLACES.filter(place => current[place] === true);

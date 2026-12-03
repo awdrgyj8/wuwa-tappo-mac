@@ -34,6 +34,17 @@ pub fn save_mode(path: &Path, mode: SessionMode) -> Result<(), String> {
     fs::rename(&temporary, path).map_err(|error| error.to_string())
 }
 
+pub fn clear_mode(path: &Path, region: Region) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "{}：{error}",
+            region.text("无法重置登录信息保存方式", "無法重設登入資訊保存方式")
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -63,6 +74,9 @@ mod tests {
         fs::write(&path, b"broken").unwrap();
         assert!(load_mode(&path, Region::Cn).unwrap_err().starts_with("登录信息保存方式配置无效"));
         assert!(load_mode(&path, Region::Global).unwrap_err().starts_with("登入資訊保存方式的設定無效"));
+        clear_mode(&path, Region::Cn).unwrap();
+        assert_eq!(load_mode(&path, Region::Cn).unwrap(), None);
+        clear_mode(&path, Region::Cn).unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 }

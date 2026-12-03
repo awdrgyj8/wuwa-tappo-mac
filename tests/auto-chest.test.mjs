@@ -41,7 +41,7 @@ test('auto chest patch exposes the official handler and records rewards before t
   assert.equal(kind, 'attach');
   assert.equal(target.open, env.view.uc);
   assert.deepEqual({ ...target.snapshot() }, {
-    loggedIn: true, account: '42', locked: false, busy: false, disabled: false,
+    loggedIn: true, account: '42', locked: false, pointerOff: false, busy: false, disabled: false,
     left: true, right: false, leftWait: 0, rightWait: 90000, clicks: 1500, minimum: 1000,
   });
   env.view.Dn.value = true; env.view.Nt.value = 0; env.setLocked(true);
@@ -53,6 +53,23 @@ test('auto chest patch exposes the official handler and records rewards before t
   assert.deepEqual(calls[1].slice(1, 2), ['left']);
   assert.equal(calls[1][2].rarity_type, 'rare');
   assert.deepEqual(calls[1].slice(3), ['accessory', 'accessory_1000']);
+});
+
+test('official 1.0.5+ pointer monitoring switch is reported and still guards the official handler', async () => {
+  // 1.0.5 starts the handler with the "disable pointer monitoring" guard, which also disables chest claiming.
+  const guarded = fixture
+    .replace('async function uc(e){', 'async function uc(e){if(Je.value)return;')
+    .replace('const Dn={value:!1}', 'const Je={value:!1},Dn={value:!1}')
+    .replace('return{uc,Dn,kt,Bt,Nt}', 'return{uc,Je,Dn,kt,Bt,Nt}');
+  const { env, calls } = runPatchedView(patchMacAutoChest(guarded));
+  const [, target] = calls.shift();
+  assert.equal(target.snapshot().pointerOff, false);
+  env.view.Je.value = true;
+  assert.equal(target.snapshot().pointerOff, true);
+  await target.open('left');
+  assert.deepEqual(calls, [], 'the official guard is kept');
+  assert.throws(() => patchMacAutoChest(guarded.replace('const Je={value:!1},', 'const ').replace('function Ie()', 'const Je={value:!1};function Ie()')), /Original chest opening flow changed/,
+    'the pointer switch must be the pet view\'s own state');
 });
 
 test('auto chest patch stops the build when the official chest flow changes', () => {
@@ -141,6 +158,9 @@ test('the menu explains why nothing is opened yet, and the log records it', asyn
   assert.equal(await summary(), '宝箱同步中，完成后自动领取');
   Object.assign(app.state, { disabled: false, locked: true });
   assert.equal(await summary(), '需要先更新应用');
+  Object.assign(app.state, { locked: false, pointerOff: true });
+  assert.equal(await summary(), '已禁用指针监控，宝箱领取暂停');
+  app.state.pointerOff = false;
   const synced = app.menus().length;
   Object.assign(app.state, { locked: false, busy: true });
   assert.equal(await app.controller.check(), false);
@@ -151,7 +171,7 @@ test('the menu explains why nothing is opened yet, and the log records it', asyn
   app.advance(10 * 60_000);
   await app.controller.check();
   const logs = app.invokes.filter(call => call.command === 'write_app_log').map(call => call.payload.message);
-  for (const line of ['[CHEST] status=logged_out', '[CHEST] status=cooldown next=06:42', '[CHEST] status=clicks clicks=999', '[CHEST] status=syncing', '[CHEST] status=update_locked']) {
+  for (const line of ['[CHEST] status=logged_out', '[CHEST] status=cooldown next=06:42', '[CHEST] status=clicks clicks=999', '[CHEST] status=syncing', '[CHEST] status=update_locked', '[CHEST] status=pointer_off']) {
     assert.ok(logs.includes(line), line);
   }
   assert.equal(logs.filter(line => line.startsWith('[CHEST] alive status=')).length, 2, 'a heartbeat every ten minutes');

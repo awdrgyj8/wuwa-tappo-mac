@@ -376,6 +376,14 @@ fn application_menu(
         false,
         None::<&str>,
     )?)?;
+    application.append(&MenuItem::with_id(
+        app,
+        "change-session-mode",
+        region.text("重新选择登录保存方式（重启）", "重新選擇登入資訊保存方式（重新啟動）"),
+        app.try_state::<crate::session::SessionStore>().is_some()
+            && !std::env::args().any(|arg| arg == "--session-only"),
+        None::<&str>,
+    )?)?;
     application.append(&PredefinedMenuItem::separator(app)?)?;
     application.append(&MenuItem::with_id(
         app,
@@ -469,6 +477,16 @@ fn event_for_id(id: &str) -> Option<(&'static str, Value)> {
     Some(event)
 }
 
+fn choose_session_after_restart(app: &AppHandle) -> Result<(), String> {
+    let path = app
+        .path()
+        .app_config_dir()
+        .map_err(|error| error.to_string())?
+        .join("session-mode.json");
+    crate::startup::clear_mode(&path, Region::from_app(app))?;
+    app.emit("tray-restart", Value::Null).map_err(|error| error.to_string())
+}
+
 pub fn setup(app: &AppHandle) -> Result<(), String> {
     let options = MenuOptions {
         labels: Labels::for_region(Region::from_app(app)),
@@ -508,6 +526,8 @@ pub fn setup(app: &AppHandle) -> Result<(), String> {
         }
         let result = if id == "open-logs" {
             crate::system::open_log_dir(app)
+        } else if id == "change-session-mode" {
+            choose_session_after_restart(app)
         } else if let Some((name, payload)) = event_for_id(id) {
             app.emit(name, payload).map_err(|e| e.to_string())
         } else {

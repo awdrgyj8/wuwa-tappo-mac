@@ -1,12 +1,12 @@
 {
   "schemaVersion": 2,
-  "application": "WuwaTappo-global 1.0.4",
+  "application": "WuwaTappo-global 1.0.6",
   "region": "GLOBAL",
   "source": {
-    "main": "index-CBYJTno0.js",
-    "room": "index-DRyeCNeO.js",
-    "login": "index-CBYJTno0.js",
-    "loginView": "login-Cvjq6MjV.js"
+    "main": "index-0FdLwWnc.js",
+    "room": "index-Cacuf2dR.js",
+    "login": "index-0FdLwWnc.js",
+    "loginView": "login-B2dzVNZs.js"
   },
   "http": {
     "baseUrl": "https://api-wutheringwaves-wuwatappo.kurogames-global.com",
@@ -135,6 +135,16 @@
         ]
       },
       {
+        "method": "PUT",
+        "path": "/api/frontend/presets",
+        "parameters": [
+          "preset_id",
+          "character_asset_id",
+          "accessory_asset_id",
+          "emote_asset_ids"
+        ]
+      },
+      {
         "method": "DELETE",
         "path": "/api/frontend/presets",
         "parameters": [
@@ -181,6 +191,19 @@
       },
       {
         "method": "POST",
+        "path": "/api/frontend/rooms/random-join",
+        "parameters": []
+      },
+      {
+        "method": "POST",
+        "path": "/api/frontend/rooms/public",
+        "parameters": [
+          "room_no",
+          "is_public"
+        ]
+      },
+      {
+        "method": "POST",
         "path": "/api/frontend/assets/favorites",
         "parameters": [
           "asset_id"
@@ -209,8 +232,7 @@
     "nativeDeepLinkRequired": true,
     "playerQuery": {
       "path": "/api/auth/player/query",
-      "is_domestic": 0,
-      "credentials": "OAuth access token as accessToken and account name as cname"
+      "is_domestic": 0
     },
     "businessLogin": {
       "path": "/api/auth/login",
@@ -233,7 +255,12 @@
     ],
     "pendingRoleStorageKey": "overseas-pending-role-select",
     "pendingRoleStorageContainsSdkToken": true,
-    "tokenCookieDays": 7,
+    "tokenLifetime": {
+      "loginExpiryField": "expire_time",
+      "renewalExpiryField": "expire_at_ms",
+      "renewalThresholdMs": 172800000,
+      "pollIntervalMs": 3600000
+    },
     "multiwindowStorageMustBeShared": true,
     "browser": {
       "loginUrl": "https://login-wutheringwaves-wuwatappo.kurogames-global.com/login/",

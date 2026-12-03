@@ -1,15 +1,17 @@
 # Wuwa Tappo · macOS
 
+**简体中文** · [English](README.en.md)
+
 [![构建](https://github.com/Last-emo-boy/wuwa-tappo-mac/actions/workflows/ci.yml/badge.svg)](https://github.com/Last-emo-boy/wuwa-tappo-mac/actions/workflows/ci.yml)
-[![下载](https://img.shields.io/github/v/release/Last-emo-boy/wuwa-tappo-mac?label=下载)](https://github.com/Last-emo-boy/wuwa-tappo-mac/releases/latest)
+[![下载](https://img.shields.io/github/v/release/awdrgyj8/wuwa-tappo-mac?label=下载)](https://github.com/awdrgyj8/wuwa-tappo-mac/releases/latest)
 
 **把 Wuwa Tappo 国服和国际服带到 Mac。** 保留各服界面、角色资源和官方服务，使用 Rust + Tauri 重建 macOS 原生后端，不需要 Wine、Windows 或虚拟机。
 
-这是社区维护的**非官方 macOS 适配版**。国服和国际服分别打包，目前均对齐官方 **1.0.4**，各自检查和跟进官方更新。
+这是社区维护的**非官方 macOS 适配版**。国服和国际服分别打包，目前均对齐官方 **1.0.6**，各自检查和跟进官方更新。
 
 ## 下载与使用
 
-前往 **[最新版本](https://github.com/Last-emo-boy/wuwa-tappo-mac/releases/latest)**，按账号所属地区选择 `.dmg`，将应用拖入「应用程序」后打开。也可下载对应的 `.zip` 解压安装。
+前往 **[最新版本](https://github.com/awdrgyj8/wuwa-tappo-mac/releases/latest)**，按账号所属地区下载 `.dmg`，把应用拖入「应用程序」后打开。也可下载对应的 `.zip` 解压安装。
 
 | 服务区域 | 应用 | 安装包前缀 |
 | --- | --- | --- |
@@ -22,7 +24,7 @@
 - **完整资源：** 各安装包包含对应地区的界面与内嵌资源，不需要另行下载或提取 EXE。登录、资源更新及在线功能仍需要联网。
 - **首次打开：** 当前版本未经过 Apple 公证；如 macOS 阻止打开，请在「系统设置 → 隐私与安全性」中确认来源后选择「仍要打开」。无需关闭系统安全保护。
 - **输入监控：** 在「系统设置 → 隐私与安全性 → 输入监控」中添加并开启所用的应用。两服需要分别授权；按系统提示退出并重新打开后，桌宠才能响应全局键盘和鼠标输入。
-- **登录：** 国服使用官方内嵌登录界面，国际服使用官方浏览器登录并返回应用。首次启动可选择「仅本次会话」或通过钥匙串记住登录。
+- **登录：** 国服使用官方内嵌登录界面，国际服使用官方浏览器登录并返回应用。首次启动可选择「仅本次会话」或选择「记住登录」：重启后从钥匙串恢复未过期的会话。之后可在 macOS 应用菜单选择「重新选择登录保存方式（重启）」。
 
 更新时先退出旧版，再覆盖「应用程序」中的同名应用；不要同时运行多个副本。若更新后桌宠不响应输入，请检查输入监控权限，必要时移除旧条目、重新添加最新版并重启应用。
 
@@ -42,9 +44,9 @@
 - 国际服的 Mac 专属文字（菜单栏、右键菜单、自动领取记录、启动画面、权限提示等）使用繁体中文；国服保持简体。
 - 闲置省电：桌宠静止时不再逐帧重绘，鼠标事件按帧合并，关闭的面板和窗口一分钟后释放内存。
 
-国服此前已进行实机启动、官方登录、房间创建及退出验证。国际服已验证启动、About 与设置面板；官方浏览器登录跳转、真实账号回调和双人联机仍需实机验收。两服的全局键鼠计数均需要系统授权；手柄功能使用系统 GameController 接口，仍需真实手柄验证。宝箱领取（含自动领取）、合成、兑换码和多显示器组合尚未完成全面实机验证。相关功能沿用官方界面和服务，不在本地模拟发奖。
+国服早期版本已实机验证官方登录、房间创建及退出；1.0.5 预发布已确认可打开库洛通行证窗口，真实账号登录仍待复测。国际服 1.0.5 预发布已有[真实账号登录及重启后会话保留的实机反馈](https://github.com/Last-emo-boy/wuwa-tappo-mac/issues/6#issuecomment-7158270681)；双人联机仍待验证。两服的全局键鼠计数均需要系统授权；手柄功能使用系统 GameController 接口，仍需真实手柄验证。宝箱领取（含自动领取）、合成、兑换码和多显示器组合尚未完成全面实机验证。相关功能沿用官方界面和服务，不在本地模拟发奖。
 
-应用内的官方更新接口目前仅提供 Windows 包，Mac 版本请从本仓库 Releases 更新，不能安装官方 EXE。
+应用内的官方更新接口目前仅提供 Windows 包，Mac 版本请从本仓库 Releases 更新，不能安装官方 EXE。设置中原来的「检查更新」按钮已改为「GitHub Releases」，点击后打开本仓库的 Releases 页面。
 
 ### 自动领取宝箱
 
@@ -111,7 +113,7 @@ npm run package
 
 ```bash
 export WUWA_REGION=cn
-npm run assets:sync -- --installer "$HOME/Downloads/WuwaTappo-cn_1.0.4_x64-setup.exe"
+npm run assets:sync -- --installer "$HOME/Downloads/WuwaTappo-cn_1.0.6_x64-setup.exe"
 npm run icons
 npm run prepare:frontend
 ```
