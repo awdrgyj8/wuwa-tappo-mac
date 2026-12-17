@@ -80,6 +80,12 @@ struct MouseButton {
     member_id: Option<u64>,
 }
 
+const CONCEALED_POSITION: MousePosition = MousePosition {
+    x: -1.0e7,
+    y: -1.0e7,
+    member_id: None,
+};
+
 type MemberResolver = Arc<dyn Fn(f64, f64) -> Option<u64> + Send + Sync>;
 type AuxiliaryHitTest = Arc<dyn Fn(f64, f64) -> bool + Send + Sync>;
 type InteractiveHitTest = Arc<dyn Fn(f64, f64) -> bool + Send + Sync>;
@@ -90,6 +96,7 @@ struct MonitorState {
     stop: AtomicBool,
     scale: AtomicU64,
     window_listener_installed: AtomicBool,
+    concealed: AtomicBool,
     run_loop: Mutex<usize>,
     event_tap: Mutex<usize>,
     error: Mutex<Option<String>>,
@@ -106,6 +113,7 @@ impl MonitorState {
             stop: AtomicBool::new(false),
             scale: AtomicU64::new(1.0f64.to_bits()),
             window_listener_installed: AtomicBool::new(false),
+            concealed: AtomicBool::new(false),
             run_loop: Mutex::new(0),
             event_tap: Mutex::new(0),
             error: Mutex::new(None),
@@ -220,6 +228,10 @@ impl InputMonitor {
             .lock()
             .map_err(|_| "input_cursor_observer_lock_poisoned")? = Some(Arc::new(observer));
         Ok(())
+    }
+
+    pub fn set_concealed(&self, concealed: bool) {
+        self.state.concealed.store(concealed, Ordering::Release);
     }
 
     pub fn status(&self) -> InputStatus {
@@ -620,6 +632,7 @@ fn run_monitor(
 enum MouseTarget {
     Main,
     Auxiliary,
+    Concealed,
 }
 
 #[derive(Default)]
@@ -629,25 +642,34 @@ struct MouseRouting {
 }
 
 impl MouseRouting {
-    fn button(&mut self, button: &'static str, pressed: bool, over_auxiliary: bool) -> bool {
-        if pressed {
+    fn button(
+        &mut self,
+        button: &'static str,
+        pressed: bool,
+        over_auxiliary: bool,
+        concealed: bool,
+    ) -> Option<MouseTarget> {
+        let target = if pressed {
             if self.pressed.contains_key(button) {
-                return false;
+                return None;
             }
             let target = if over_auxiliary {
                 MouseTarget::Auxiliary
+            } else if concealed {
+                MouseTarget::Concealed
             } else {
                 MouseTarget::Main
             };
             self.pressed.insert(button, target);
-            target == MouseTarget::Main
+            target
         } else {
-            self.pressed.remove(button) == Some(MouseTarget::Main)
-        }
+            self.pressed.remove(button)?
+        };
+        (target != MouseTarget::Auxiliary).then_some(target)
     }
 
-    fn movement(&self, over_auxiliary: bool) -> bool {
-        self.main_button_held() || (self.pressed.is_empty() && !over_auxiliary)
+    fn movement(&self, over_auxiliary: bool, concealed: bool) -> bool {
+        self.main_button_held() || (self.pressed.is_empty() && !over_auxiliary && !concealed)
     }
 
     fn main_button_held(&self) -> bool {
@@ -779,7 +801,8 @@ fn route_event(
         NativeInput::Move(point) => {
             let point = physical_mouse_point(point, state);
             let over_auxiliary = over_auxiliary_window(point, state)?;
-            if !routing.movement(over_auxiliary) {
+            let concealed = state.concealed.load(Ordering::Acquire);
+            if !routing.movement(over_auxiliary, concealed) {
                 return Ok(std::mem::take(&mut routing.main_hover).then_some(RoutedInput::Leave));
             }
             routing.main_hover = true;
@@ -801,11 +824,16 @@ fn route_event(
             } else {
                 false
             };
-            if !routing.button(button, pressed, over_auxiliary) {
+            let concealed = state.concealed.load(Ordering::Acquire);
+            let Some(target) = routing.button(button, pressed, over_auxiliary, concealed) else {
                 return Ok(None);
-            }
-            let position = resolve_mouse_position(point, state)?;
-            routing.main_hover = true;
+            };
+            let position = if target == MouseTarget::Concealed {
+                CONCEALED_POSITION
+            } else {
+                routing.main_hover = true;
+                resolve_mouse_position(point, state)?
+            };
             Ok(Some(RoutedInput::Button {
                 position,
                 button: MouseButton {
@@ -1272,7 +1300,7 @@ mod tests {
             move_pace(&member, &routing, &state).unwrap(),
             MovePace::Near
         );
-        assert!(routing.button("left", true, false));
+        assert!(routing.button("left", true, false, false).is_some());
         assert_eq!(
             move_pace(&at(500.0, 0.0), &routing, &state).unwrap(),
             MovePace::Drag
@@ -1534,6 +1562,110 @@ mod tests {
         )
         .unwrap()
         .is_none());
+        assert!(route_button(&mut routing, &state, 150.0, "left", true).is_none());
+        assert!(route_button(&mut routing, &state, 50.0, "left", false).is_none());
+    }
+
+    fn concealed_test_state() -> Arc<MonitorState> {
+        let (context, _) = test_context();
+        let state = context.state;
+        *state.member_resolver.lock().unwrap() = Some(Arc::new(|_, _| Some(7)));
+        state.concealed.store(true, Ordering::Release);
+        state
+    }
+
+    fn button_position(event: Option<RoutedInput>) -> Option<(MousePosition, Option<u64>)> {
+        match event {
+            Some(RoutedInput::Button { position, button }) => Some((position, button.member_id)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn concealed_pet_receives_counted_clicks_away_from_every_region() {
+        let state = concealed_test_state();
+        let mut routing = MouseRouting::default();
+        let press = button_position(route_button(&mut routing, &state, 40.0, "right", true));
+        let release = button_position(route_button(&mut routing, &state, 40.0, "right", false));
+        assert_eq!(press, Some((CONCEALED_POSITION, None)));
+        assert_eq!(release, Some((CONCEALED_POSITION, None)));
+        assert!(routing.pressed.is_empty());
+    }
+
+    #[test]
+    fn concealed_pet_gets_one_leave_and_no_hover_or_member_lookup() {
+        let state = concealed_test_state();
+        *state.member_resolver.lock().unwrap() = Some(Arc::new(|_, _| {
+            panic!("concealed pet must not be resolved")
+        }));
+        let mut routing = MouseRouting {
+            main_hover: true,
+            ..MouseRouting::default()
+        };
+        let mut movement = || {
+            route_event(
+                NativeInput::Move(Point { x: 40.0, y: 50.0 }),
+                &mut routing,
+                &state,
+            )
+            .unwrap()
+        };
+        assert!(matches!(movement(), Some(RoutedInput::Leave)));
+        assert!(movement().is_none());
+        assert!(movement().is_none());
+    }
+
+    #[test]
+    fn press_before_concealment_keeps_its_real_release_and_drag() {
+        let state = concealed_test_state();
+        state.concealed.store(false, Ordering::Release);
+        let mut routing = MouseRouting::default();
+        let press = button_position(route_button(&mut routing, &state, 40.0, "left", true));
+        assert_eq!(press.map(|(position, _)| position.x), Some(40.0));
+        state.concealed.store(true, Ordering::Release);
+        assert!(matches!(
+            route_event(
+                NativeInput::Move(Point { x: 60.0, y: 50.0 }),
+                &mut routing,
+                &state
+            )
+            .unwrap(),
+            Some(RoutedInput::Move(_))
+        ));
+        let release = button_position(route_button(&mut routing, &state, 60.0, "left", false));
+        assert_eq!(release.map(|(position, _)| position.x), Some(60.0));
+        assert!(routing.pressed.is_empty());
+    }
+
+    #[test]
+    fn press_during_concealment_releases_cleanly_after_the_pet_returns() {
+        let state = concealed_test_state();
+        let mut routing = MouseRouting::default();
+        assert!(route_button(&mut routing, &state, 40.0, "left", true).is_some());
+        state.concealed.store(false, Ordering::Release);
+        assert!(route_event(
+            NativeInput::Move(Point { x: 60.0, y: 50.0 }),
+            &mut routing,
+            &state
+        )
+        .unwrap()
+        .is_none());
+        let release = button_position(route_button(&mut routing, &state, 60.0, "left", false));
+        assert_eq!(release, Some((CONCEALED_POSITION, None)));
+        let next = route_event(
+            NativeInput::Move(Point { x: 60.0, y: 50.0 }),
+            &mut routing,
+            &state,
+        )
+        .unwrap();
+        assert!(matches!(next, Some(RoutedInput::Move(position)) if position.member_id == Some(7)));
+    }
+
+    #[test]
+    fn auxiliary_window_keeps_priority_over_concealment() {
+        let state = auxiliary_test_state();
+        state.concealed.store(true, Ordering::Release);
+        let mut routing = MouseRouting::default();
         assert!(route_button(&mut routing, &state, 150.0, "left", true).is_none());
         assert!(route_button(&mut routing, &state, 50.0, "left", false).is_none());
     }

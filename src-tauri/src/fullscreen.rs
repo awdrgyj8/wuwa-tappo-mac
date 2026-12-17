@@ -1,11 +1,18 @@
-use objc2::MainThreadMarker;
-use objc2_app_kit::{NSApplication, NSApplicationPresentationOptions, NSWorkspace};
+use block2::RcBlock;
+use objc2::{rc::Retained, runtime::ProtocolObject, MainThreadMarker};
+use objc2_app_kit::{
+    NSApplication, NSApplicationDidChangeScreenParametersNotification,
+    NSApplicationPresentationOptions, NSWorkspace, NSWorkspaceActiveSpaceDidChangeNotification,
+    NSWorkspaceDidActivateApplicationNotification,
+};
 use objc2_core_foundation::{CFDictionary, CFNumber, CFString, CFType, CGRect};
 use objc2_core_graphics::{
     kCGNullWindowID, kCGWindowAlpha, kCGWindowBounds, kCGWindowOwnerPID, CGDisplayBounds, CGError,
     CGGetActiveDisplayList, CGRectMakeWithDictionaryRepresentation, CGWindowListCopyWindowInfo,
     CGWindowListOption,
 };
+use objc2_foundation::{NSNotification, NSNotificationCenter, NSObjectProtocol, NSOperationQueue};
+use std::{cell::RefCell, ptr::NonNull, sync::Arc};
 
 #[derive(Clone, Copy)]
 struct WindowMetadata {
@@ -16,22 +23,86 @@ struct WindowMetadata {
 
 pub fn foreground_application_fullscreen() -> Result<bool, String> {
     let mtm = MainThreadMarker::new().ok_or("Screen state must be read on the main thread")?;
-    let Some(application) = NSWorkspace::sharedWorkspace().frontmostApplication() else {
+    let Some(foreground_pid) = foreground_pid() else {
         return Ok(false);
     };
-    let foreground_pid = application.processIdentifier();
-    let own_pid = std::process::id();
-    // The pet's screen-sized shell must not enable automatic game mode.
-    if foreground_pid <= 0 || foreground_pid as u32 == own_pid {
-        return Ok(false);
-    }
-    if NSApplication::sharedApplication(mtm)
-        .currentSystemPresentationOptions()
-        .contains(NSApplicationPresentationOptions::FullScreen)
-    {
+    if presentation_fullscreen(mtm) {
         return Ok(true);
     }
+    let Some(window) = foreground_window(foreground_pid)? else {
+        return Ok(false);
+    };
+    Ok(foreground_window_is_fullscreen(
+        &[window],
+        foreground_pid,
+        std::process::id(),
+        &active_display_bounds()?,
+    ))
+}
 
+pub fn foreground_fullscreen_display() -> Result<Option<CGRect>, String> {
+    let mtm = MainThreadMarker::new().ok_or("Screen state must be read on the main thread")?;
+    let Some(foreground_pid) = foreground_pid() else {
+        return Ok(None);
+    };
+    if !presentation_fullscreen(mtm) {
+        return Ok(None);
+    }
+    let Some(window) = foreground_window(foreground_pid)? else {
+        return Ok(None);
+    };
+    Ok(window_display(window.bounds, &active_display_bounds()?))
+}
+
+pub fn observe_changes(on_change: impl Fn() + Send + Sync + 'static) -> Result<(), String> {
+    MainThreadMarker::new().ok_or("Screen observers must start on the main thread")?;
+    let on_change = Arc::new(on_change);
+    let workspace = NSWorkspace::sharedWorkspace().notificationCenter();
+    let names = unsafe {
+        [
+            (&workspace, NSWorkspaceActiveSpaceDidChangeNotification),
+            (&workspace, NSWorkspaceDidActivateApplicationNotification),
+        ]
+    };
+    let default = NSNotificationCenter::defaultCenter();
+    let screens = (&default, unsafe {
+        NSApplicationDidChangeScreenParametersNotification
+    });
+    for (center, name) in names.into_iter().chain([screens]) {
+        let on_change = on_change.clone();
+        let handler = RcBlock::new(move |_: NonNull<NSNotification>| on_change());
+        let observer = unsafe {
+            center.addObserverForName_object_queue_usingBlock(
+                Some(name),
+                None,
+                Some(&NSOperationQueue::mainQueue()),
+                &handler,
+            )
+        };
+        OBSERVERS.with(|observers| observers.borrow_mut().push(observer));
+    }
+    Ok(())
+}
+
+thread_local! {
+    static OBSERVERS: RefCell<Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+fn foreground_pid() -> Option<i32> {
+    let application = NSWorkspace::sharedWorkspace().frontmostApplication()?;
+    let foreground_pid = application.processIdentifier();
+    // The pet's screen-sized shell must not enable automatic game mode.
+    (foreground_pid > 0 && foreground_pid as u32 != std::process::id()).then_some(foreground_pid)
+}
+
+fn presentation_fullscreen(mtm: MainThreadMarker) -> bool {
+    NSApplication::sharedApplication(mtm)
+        .currentSystemPresentationOptions()
+        .contains(NSApplicationPresentationOptions::FullScreen)
+}
+
+fn foreground_window(foreground_pid: i32) -> Result<Option<WindowMetadata>, String> {
     // Only public window metadata is read, not names or window contents.
     let windows = CGWindowListCopyWindowInfo(
         CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
@@ -76,18 +147,13 @@ pub fn foreground_application_fullscreen() -> Result<bool, String> {
         if !valid_bounds(bounds) {
             continue;
         }
-        return Ok(foreground_window_is_fullscreen(
-            &[WindowMetadata {
-                owner_pid,
-                alpha,
-                bounds,
-            }],
-            foreground_pid,
-            own_pid,
-            &active_display_bounds()?,
-        ));
+        return Ok(Some(WindowMetadata {
+            owner_pid,
+            alpha,
+            bounds,
+        }));
     }
-    Ok(false)
+    Ok(None)
 }
 
 fn active_display_bounds() -> Result<Vec<CGRect>, String> {
@@ -138,6 +204,28 @@ fn matches_display(window: CGRect, display: CGRect) -> bool {
         .iter()
         .zip(edges(display))
         .all(|(window, display)| (window - display).abs() <= 1.0)
+}
+
+fn window_display(window: CGRect, displays: &[CGRect]) -> Option<CGRect> {
+    displays
+        .iter()
+        .copied()
+        .find(|display| matches_display(window, *display))
+}
+
+pub fn display_conceals(display: Option<CGRect>, pet: CGRect) -> bool {
+    let Some(display) = display else {
+        return false;
+    };
+    if !valid_bounds(pet) || !valid_bounds(display) {
+        return false;
+    }
+    let x = pet.origin.x + pet.size.width / 2.0;
+    let y = pet.origin.y + pet.size.height / 2.0;
+    x >= display.origin.x
+        && x < display.origin.x + display.size.width
+        && y >= display.origin.y
+        && y < display.origin.y + display.size.height
 }
 
 fn foreground_window_is_fullscreen(
@@ -296,6 +384,48 @@ mod tests {
             42,
             7,
             &[]
+        ));
+    }
+
+    #[test]
+    fn fullscreen_window_resolves_to_its_own_display() {
+        let primary = bounds(0.0, 0.0, 1512.0, 982.0);
+        let secondary = bounds(-1920.0, -200.0, 1920.0, 1080.0);
+        let displays = [primary, secondary];
+        assert_eq!(window_display(secondary, &displays), Some(secondary));
+        assert_eq!(window_display(primary, &displays), Some(primary));
+        assert_eq!(
+            window_display(bounds(0.0, 37.0, 1512.0, 880.0), &displays),
+            None
+        );
+        assert_eq!(window_display(primary, &[]), None);
+    }
+
+    #[test]
+    fn only_the_pet_on_the_fullscreen_display_is_concealed() {
+        let primary = bounds(0.0, 0.0, 1512.0, 982.0);
+        let secondary = bounds(-1920.0, -200.0, 1920.0, 1080.0);
+        assert!(display_conceals(Some(primary), primary));
+        assert!(display_conceals(Some(secondary), secondary));
+        assert!(!display_conceals(Some(secondary), primary));
+        assert!(!display_conceals(Some(primary), secondary));
+        assert!(!display_conceals(None, primary));
+    }
+
+    #[test]
+    fn display_edges_and_unknown_pet_geometry_do_not_conceal() {
+        let primary = bounds(0.0, 0.0, 1512.0, 982.0);
+        let right = bounds(1512.0, 0.0, 1920.0, 1080.0);
+        assert!(!display_conceals(Some(primary), right));
+        assert!(!display_conceals(Some(right), primary));
+        assert!(!display_conceals(Some(primary), bounds(0.0, 0.0, 0.0, 0.0)));
+        assert!(!display_conceals(
+            Some(primary),
+            bounds(f64::NAN, 0.0, 1512.0, 982.0)
+        ));
+        assert!(display_conceals(
+            Some(primary),
+            bounds(100.0, 100.0, 400.0, 300.0)
         ));
     }
 }

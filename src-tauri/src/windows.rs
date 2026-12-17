@@ -2,6 +2,7 @@ use crate::{
     geometry::{work_area_insets, HitRegion},
     session::SessionStore,
 };
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -33,6 +34,8 @@ const GEOMETRY_SAFETY_REFRESH: Duration = Duration::from_secs(2);
 // Logical pixels around pet/dock content that still count as "near" for input pacing.
 const INTERACTIVE_MARGIN: f64 = 64.;
 const OVERLAY_WINDOW_LEVEL: isize = 21;
+const CONCEALMENT_SETTLE: Duration = Duration::from_secs(1);
+const CONCEALMENT_RECHECK: Duration = Duration::from_secs(1);
 
 pub const COMMANDS: &[&str] = &[
     "apply_main_window_position",
@@ -98,12 +101,16 @@ pub struct WindowState {
     passthrough_applied: Mutex<Option<bool>>,
     /// Last time the input tap reported the cursor.
     cursor_observed_at: Mutex<Option<Instant>>,
+    fullscreen_display: Mutex<Option<CGRect>>,
+    concealment_checked_at: Mutex<Option<Instant>>,
 }
 
 #[derive(Clone, Copy, Default)]
 struct MainGeometry {
     left: f64,
     top: f64,
+    width: f64,
+    height: f64,
     scale: f64,
 }
 
@@ -114,11 +121,15 @@ struct HitState {
     window_passthrough: bool,
     force_ignore: bool,
     swallow: bool,
+    concealed: bool,
 }
 
 impl HitState {
     /// Whether a cursor at main-window logical coordinates should click through the pet window.
     fn ignores_cursor(&self, x: f64, y: f64) -> bool {
+        if self.concealed {
+            return true;
+        }
         if self.swallow {
             return false;
         }
@@ -185,9 +196,12 @@ fn refresh_geometry(app: &AppHandle, label: &str) -> Result<(), String> {
     let pos = window.inner_position().map_err(err)?;
     let state = app.state::<WindowState>();
     if label == "main" {
+        let size = window.inner_size().map_err(err)?;
         *state.main_geometry.write().map_err(err)? = MainGeometry {
             left: pos.x as f64 / scale,
             top: pos.y as f64 / scale,
+            width: size.width as f64 / scale,
+            height: size.height as f64 / scale,
             scale,
         };
     } else if label != "toast" {
@@ -275,7 +289,85 @@ fn assume_passthrough(app: &AppHandle, ignored: bool) -> Result<(), String> {
 /// Main-thread refresh after the main window was moved or resized by a command.
 fn refresh_main_layout(app: &AppHandle) -> Result<(), String> {
     refresh_geometry(app, "main")?;
+    update_concealment(app)?;
     refresh_passthrough(app)
+}
+
+fn refresh_concealment(app: &AppHandle) -> Result<(), String> {
+    let state = app.state::<WindowState>();
+    *state.concealment_checked_at.lock().map_err(err)? = Some(Instant::now());
+    *state.fullscreen_display.lock().map_err(err)? =
+        crate::fullscreen::foreground_fullscreen_display()?;
+    update_concealment(app)
+}
+
+fn schedule_concealment_refresh(app: &AppHandle) {
+    let handle = app.clone();
+    if let Err(error) = app.run_on_main_thread(move || {
+        if let Err(error) = refresh_concealment(&handle) {
+            eprintln!("Could not refresh full screen state: {error}");
+        }
+    }) {
+        eprintln!("Could not schedule full screen state refresh: {error}");
+    }
+}
+
+fn update_concealment(app: &AppHandle) -> Result<(), String> {
+    let state = app.state::<WindowState>();
+    let display = *state.fullscreen_display.lock().map_err(err)?;
+    let geometry = *state.main_geometry.read().map_err(err)?;
+    let pet = CGRect::new(
+        CGPoint::new(geometry.left, geometry.top),
+        CGSize::new(geometry.width, geometry.height),
+    );
+    let concealed = crate::fullscreen::display_conceals(display, pet);
+    let changed = std::mem::replace(&mut state.hit.write().map_err(err)?.concealed, concealed)
+        != concealed;
+    app.state::<crate::input::InputMonitor>()
+        .set_concealed(concealed);
+    if changed {
+        if concealed {
+            main_window(app)?
+                .set_cursor_icon(tauri::CursorIcon::Default)
+                .map_err(err)?;
+        }
+        refresh_passthrough(app)?;
+    }
+    Ok(())
+}
+
+fn watch_concealment(app: &AppHandle) -> Result<(), String> {
+    let app = app.clone();
+    crate::fullscreen::observe_changes(move || {
+        schedule_concealment_refresh(&app);
+        let app = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(CONCEALMENT_SETTLE);
+            schedule_concealment_refresh(&app);
+        });
+    })
+}
+
+fn recheck_concealment_near_pet(app: &AppHandle, x: f64, y: f64) {
+    let state = app.state::<WindowState>();
+    let (Ok(geometry), Ok(hit)) = (state.main_geometry.read(), state.hit.read()) else {
+        return;
+    };
+    let (x, y) = (x - geometry.left, y - geometry.top);
+    let near = hit
+        .input_regions
+        .iter()
+        .chain(hit.regions.iter())
+        .any(|r| r.near(x, y, INTERACTIVE_MARGIN));
+    drop((geometry, hit));
+    let Ok(mut checked_at) = state.concealment_checked_at.lock() else {
+        return;
+    };
+    if near && checked_at.is_none_or(|at| at.elapsed() >= CONCEALMENT_RECHECK) {
+        *checked_at = Some(Instant::now());
+        drop(checked_at);
+        schedule_concealment_refresh(app);
+    }
 }
 
 /// WebKit suspends a page it considers inactive (for example while the screen saver or
@@ -909,6 +1001,12 @@ pub fn dispatch(
             return crate::menu::sync_auto_chest(app, args);
         }
         "popup_main_dock_context_menu" => {
+            if let Err(error) = refresh_concealment(app) {
+                eprintln!("Could not read full screen state: {error}");
+            }
+            if state.hit.read().map_err(err)?.concealed {
+                return Ok(Value::Null);
+            }
             return crate::menu::popup(
                 app,
                 &main_window(app)?,
@@ -932,6 +1030,9 @@ pub fn setup(app: &AppHandle) -> Result<(), String> {
     w.set_ignore_cursor_events(true).map_err(err)?;
     assume_passthrough(app, true)?;
     w.show().map_err(err)?;
+    if let Err(error) = watch_concealment(app).and_then(|()| refresh_concealment(app)) {
+        eprintln!("Full screen state unavailable: {error}");
+    }
     if cfg!(debug_assertions) && std::env::args().any(|arg| arg == "--inspect") {
         w.open_devtools();
     }
@@ -1036,6 +1137,7 @@ fn passthrough_fallback(app: AppHandle) {
                 eprintln!("Hit region update stopped: {error}");
                 break;
             }
+            recheck_concealment_near_pet(&app, x, y);
         }
         let moving = moved_at.is_some_and(|at| now.duration_since(at) < PASSTHROUGH_SETTLE);
         // Window moves arrive as events; this only covers display changes that
@@ -1102,6 +1204,28 @@ mod tests {
         };
         assert!(passthrough.ignores_cursor(50., 40.));
         assert!(!passthrough.ignores_cursor(520., 520.));
+    }
+
+    #[test]
+    fn concealed_pet_ignores_the_cursor_even_while_swallowing_or_over_a_region() {
+        let hit = HitState {
+            regions: vec![region(10., 20.)],
+            input_regions: vec![region(10., 20.)],
+            swallow: true,
+            ..HitState::default()
+        };
+        assert!(!hit.ignores_cursor(50., 40.));
+        let concealed = HitState {
+            concealed: true,
+            ..hit
+        };
+        assert!(concealed.ignores_cursor(50., 40.));
+        assert!(concealed.ignores_cursor(500., 500.));
+        let restored = HitState {
+            concealed: false,
+            ..concealed
+        };
+        assert!(!restored.ignores_cursor(50., 40.));
     }
 
     #[test]
