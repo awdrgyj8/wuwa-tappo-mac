@@ -708,7 +708,6 @@ pub fn dispatch(
             let w = app
                 .get_webview_window("panel")
                 .ok_or("Panel window is unavailable")?;
-            w.set_always_on_top(true).map_err(err)?;
             raise_window_level(&w)?;
             w.set_focus().map_err(err)?;
         }
@@ -841,9 +840,10 @@ pub fn dispatch(
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
             let main = main_window(app)?;
-            main.set_always_on_top(top).map_err(err)?;
             if top {
                 raise_window_level(&main)?;
+            } else {
+                main.set_always_on_top(false).map_err(err)?;
             }
             // In the original fullscreen shell the Vue dock, not the OS window,
             // applies the selected corner; moving this window would move it twice.
