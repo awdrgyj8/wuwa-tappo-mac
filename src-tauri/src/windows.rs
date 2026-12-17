@@ -2,7 +2,6 @@ use crate::{
     geometry::{work_area_insets, HitRegion},
     session::SessionStore,
 };
-use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -101,7 +100,6 @@ pub struct WindowState {
     passthrough_applied: Mutex<Option<bool>>,
     /// Last time the input tap reported the cursor.
     cursor_observed_at: Mutex<Option<Instant>>,
-    fullscreen_display: Mutex<Option<CGRect>>,
     concealment_checked_at: Mutex<Option<Instant>>,
 }
 
@@ -109,8 +107,6 @@ pub struct WindowState {
 struct MainGeometry {
     left: f64,
     top: f64,
-    width: f64,
-    height: f64,
     scale: f64,
 }
 
@@ -196,12 +192,9 @@ fn refresh_geometry(app: &AppHandle, label: &str) -> Result<(), String> {
     let pos = window.inner_position().map_err(err)?;
     let state = app.state::<WindowState>();
     if label == "main" {
-        let size = window.inner_size().map_err(err)?;
         *state.main_geometry.write().map_err(err)? = MainGeometry {
             left: pos.x as f64 / scale,
             top: pos.y as f64 / scale,
-            width: size.width as f64 / scale,
-            height: size.height as f64 / scale,
             scale,
         };
     } else if label != "toast" {
@@ -289,16 +282,37 @@ fn assume_passthrough(app: &AppHandle, ignored: bool) -> Result<(), String> {
 /// Main-thread refresh after the main window was moved or resized by a command.
 fn refresh_main_layout(app: &AppHandle) -> Result<(), String> {
     refresh_geometry(app, "main")?;
-    update_concealment(app)?;
     refresh_passthrough(app)
 }
 
 fn refresh_concealment(app: &AppHandle) -> Result<(), String> {
     let state = app.state::<WindowState>();
     *state.concealment_checked_at.lock().map_err(err)? = Some(Instant::now());
-    *state.fullscreen_display.lock().map_err(err)? =
-        crate::fullscreen::foreground_fullscreen_display()?;
-    update_concealment(app)
+    let window = main_window(app)?;
+    let concealed = window
+        .ns_window()
+        .map_err(err)
+        .and_then(|ptr| {
+            let ns_window = unsafe { &*(ptr as *const objc2_app_kit::NSWindow) };
+            crate::fullscreen::window_concealed(ns_window.windowNumber())
+        })
+        .unwrap_or_else(|error| {
+            eprintln!("Could not read the pet window state: {error}");
+            false
+        });
+    let changed = std::mem::replace(&mut state.hit.write().map_err(err)?.concealed, concealed)
+        != concealed;
+    app.state::<crate::input::InputMonitor>()
+        .set_concealed(concealed);
+    if changed {
+        if concealed {
+            window
+                .set_cursor_icon(tauri::CursorIcon::Default)
+                .map_err(err)?;
+        }
+        refresh_passthrough(app)?;
+    }
+    Ok(())
 }
 
 fn schedule_concealment_refresh(app: &AppHandle) {
@@ -312,40 +326,18 @@ fn schedule_concealment_refresh(app: &AppHandle) {
     }
 }
 
-fn update_concealment(app: &AppHandle) -> Result<(), String> {
-    let state = app.state::<WindowState>();
-    let display = *state.fullscreen_display.lock().map_err(err)?;
-    let geometry = *state.main_geometry.read().map_err(err)?;
-    let pet = CGRect::new(
-        CGPoint::new(geometry.left, geometry.top),
-        CGSize::new(geometry.width, geometry.height),
-    );
-    let concealed = crate::fullscreen::display_conceals(display, pet);
-    let changed = std::mem::replace(&mut state.hit.write().map_err(err)?.concealed, concealed)
-        != concealed;
-    app.state::<crate::input::InputMonitor>()
-        .set_concealed(concealed);
-    if changed {
-        if concealed {
-            main_window(app)?
-                .set_cursor_icon(tauri::CursorIcon::Default)
-                .map_err(err)?;
-        }
-        refresh_passthrough(app)?;
-    }
-    Ok(())
+fn refresh_concealment_settled(app: &AppHandle) {
+    schedule_concealment_refresh(app);
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(CONCEALMENT_SETTLE);
+        schedule_concealment_refresh(&app);
+    });
 }
 
 fn watch_concealment(app: &AppHandle) -> Result<(), String> {
-    let app = app.clone();
-    crate::fullscreen::observe_changes(move || {
-        schedule_concealment_refresh(&app);
-        let app = app.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(CONCEALMENT_SETTLE);
-            schedule_concealment_refresh(&app);
-        });
-    })
+    let handle = app.clone();
+    crate::fullscreen::observe_changes(move || refresh_concealment_settled(&handle))
 }
 
 fn recheck_concealment_near_pet(app: &AppHandle, x: f64, y: f64) {
@@ -1030,9 +1022,10 @@ pub fn setup(app: &AppHandle) -> Result<(), String> {
     w.set_ignore_cursor_events(true).map_err(err)?;
     assume_passthrough(app, true)?;
     w.show().map_err(err)?;
-    if let Err(error) = watch_concealment(app).and_then(|()| refresh_concealment(app)) {
+    if let Err(error) = watch_concealment(app) {
         eprintln!("Full screen state unavailable: {error}");
     }
+    refresh_concealment_settled(app);
     if cfg!(debug_assertions) && std::env::args().any(|arg| arg == "--inspect") {
         w.open_devtools();
     }
