@@ -1,5 +1,5 @@
 use crate::{
-    geometry::{work_area_insets, HitRegion},
+    geometry::{work_area_insets, HitRegion, Insets},
     session::SessionStore,
 };
 use serde::Deserialize;
@@ -566,7 +566,7 @@ fn fullscreen_shell(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-fn safe_area(app: &AppHandle) -> Result<Value, String> {
+fn main_insets(app: &AppHandle) -> Result<Insets, String> {
     let w = main_window(app)?;
     let m = w
         .current_monitor()
@@ -575,7 +575,7 @@ fn safe_area(app: &AppHandle) -> Result<Value, String> {
     let p = m.position();
     let s = m.size();
     let a = m.work_area();
-    let insets = work_area_insets(
+    Ok(work_area_insets(
         (p.x as f64, p.y as f64, s.width as f64, s.height as f64),
         (
             a.position.x as f64,
@@ -584,9 +584,12 @@ fn safe_area(app: &AppHandle) -> Result<Value, String> {
             a.size.height as f64,
         ),
         m.scale_factor(),
-    );
+    ))
+}
+
+fn safe_area(app: &AppHandle) -> Result<Value, String> {
     Ok(
-        json!({"insets": insets, "autoHideEdge": null, "foregroundFullscreen": foreground_fullscreen(app)?,
+        json!({"insets": main_insets(app)?, "autoHideEdge": null, "foregroundFullscreen": foreground_fullscreen(app)?,
             "foregroundApplicationFullscreen": crate::fullscreen::foreground_application_fullscreen()?}),
     )
 }
@@ -962,7 +965,9 @@ pub fn dispatch(
             }
         }
         "get_main_desktop_safe_area" => return safe_area(app),
-        "get_main_taskbar_insets" => return Ok(safe_area(app)?["insets"].clone()),
+        // The page reads this right after the safe area, every 1.5 seconds. It must not
+        // repeat the on-screen window scan behind the full screen state.
+        "get_main_taskbar_insets" => return Ok(json!(main_insets(app)?)),
         "set_overlay_cursor" | "set_native_input_cursor" => {
             let kind = args
                 .get("kind")
