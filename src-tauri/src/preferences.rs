@@ -1,17 +1,9 @@
 //! User settings mirrored out of the WebView's localStorage into Application Support, so
 //! they survive app updates and WebKit data resets. scripts/mac-preferences.js keeps the
 //! WebView copy live and restores it from this file when it goes missing.
+use crate::atomic_file::{self, Flush};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::BTreeMap,
-    fs::{self, OpenOptions},
-    io::{self, Write},
-    path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
-        Mutex,
-    },
-};
+use std::{collections::BTreeMap, fs, io, path::PathBuf, sync::Mutex};
 
 /// localStorage keys that hold settings, never sign-in data or caches.
 pub const KEYS: &[&str] = &[
@@ -24,7 +16,6 @@ pub const KEYS: &[&str] = &[
     "wuwatappo-mac-auto-chest-v1",
 ];
 const MAX_VALUE_BYTES: usize = 256 * 1024;
-static WRITE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default, Serialize, Deserialize)]
 struct PreferenceFile {
@@ -32,12 +23,22 @@ struct PreferenceFile {
     values: BTreeMap<String, String>,
 }
 
-pub struct PreferenceStore {
-    path: PathBuf,
-    values: Mutex<BTreeMap<String, String>>,
+#[derive(Default)]
+struct Preferences {
+    values: BTreeMap<String, String>,
+    /// The file does not hold `values` yet, also after a failed write.
+    unsaved: bool,
     /// Set by the official local data reset. The app restarts with defaults, so saves
     /// from the closing WebView must not write the old settings back.
-    reset: AtomicBool,
+    reset: bool,
+}
+
+pub struct PreferenceStore {
+    path: PathBuf,
+    current: Mutex<Preferences>,
+    /// Held for a whole write or reset, so an older snapshot never replaces a newer one.
+    /// Always taken before `current`.
+    writing: Mutex<()>,
 }
 
 fn allowed(key: &str, value: &str) -> bool {
@@ -63,58 +64,102 @@ impl PreferenceStore {
         values.retain(|key, value| allowed(key, value));
         Self {
             path,
-            values: Mutex::new(values),
-            reset: AtomicBool::new(false),
+            current: Mutex::new(Preferences {
+                values,
+                ..Preferences::default()
+            }),
+            writing: Mutex::new(()),
         }
     }
 
     pub fn initialization_script(&self) -> String {
         let values = self
-            .values
+            .current
             .lock()
             .ok()
-            .and_then(|values| serde_json::to_string(&*values).ok())
+            .and_then(|current| serde_json::to_string(&current.values).ok())
             .unwrap_or_else(|| "{}".into());
         format!("Object.defineProperty(window,'__WUWATAPPO_PREFERENCES__',{{value:Object.freeze({values}),writable:false,configurable:false}});")
     }
 
-    pub fn save(&self, key: &str, value: Option<String>) -> Result<(), String> {
+    /// Takes a value over in memory only, so windows opened from now on see it. Returns
+    /// whether the file still needs a `flush`.
+    pub fn stage(&self, key: &str, value: Option<String>) -> Result<bool, String> {
         if !KEYS.contains(&key) {
             return Err("preference_key_not_allowed".into());
         }
         if value.as_ref().is_some_and(|value| !allowed(key, value)) {
             return Err("preference_value_too_large".into());
         }
-        let mut values = self
-            .values
+        let mut current = self
+            .current
             .lock()
             .map_err(|_| "preference_store_poisoned")?;
-        if self.reset.load(Ordering::Acquire) {
-            return Ok(());
+        if current.reset {
+            return Ok(false);
         }
         let changed = match value {
-            Some(value) if values.get(key) == Some(&value) => false,
+            Some(value) if current.values.get(key) == Some(&value) => false,
             Some(value) => {
-                values.insert(key.into(), value);
+                current.values.insert(key.into(), value);
                 true
             }
-            None => values.remove(key).is_some(),
+            None => current.values.remove(key).is_some(),
         };
-        if !changed {
-            return Ok(());
+        current.unsaved |= changed;
+        Ok(current.unsaved)
+    }
+
+    /// Writes everything staged so far. Values staged while a write runs share the next one.
+    pub fn flush(&self) -> Result<(), String> {
+        let _writing = self
+            .writing
+            .lock()
+            .map_err(|_| "preference_store_poisoned")?;
+        let data = {
+            let mut current = self
+                .current
+                .lock()
+                .map_err(|_| "preference_store_poisoned")?;
+            if !current.unsaved || current.reset {
+                return Ok(());
+            }
+            current.unsaved = false;
+            PreferenceFile {
+                version: 1,
+                values: current.values.clone(),
+            }
+        };
+        let result = serde_json::to_vec_pretty(&data)
+            .map_err(|error| format!("serialize_failed: {error}"))
+            .and_then(|mut encoded| {
+                encoded.push(b'\n');
+                atomic_file::replace(&self.path, &encoded, Flush::Ordered)
+            });
+        if let Err(error) = result {
+            // Keep it due, so the next save or quitting the app tries again.
+            if let Ok(mut current) = self.current.lock() {
+                current.unsaved = true;
+            }
+            return Err(format!("preference_{error}"));
         }
-        write(&self.path, &values)
+        Ok(())
     }
 
     /// Forgets every saved setting until the app restarts, so the official reset is
     /// not undone by restoring this copy into the cleared WebView.
     pub fn reset_for_restart(&self) -> Result<(), String> {
-        let mut values = self
-            .values
+        let _writing = self
+            .writing
             .lock()
             .map_err(|_| "preference_store_poisoned")?;
-        self.reset.store(true, Ordering::Release);
-        values.clear();
+        *self
+            .current
+            .lock()
+            .map_err(|_| "preference_store_poisoned")? = Preferences {
+            reset: true,
+            ..Preferences::default()
+        };
         match fs::remove_file(&self.path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -123,63 +168,38 @@ impl PreferenceStore {
     }
 }
 
-fn write(path: &Path, values: &BTreeMap<String, String>) -> Result<(), String> {
-    let directory = path.parent().ok_or("preference_directory_missing")?;
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder
-        .create(directory)
-        .map_err(|error| format!("preference_directory_failed: {error}"))?;
-    let temporary = directory.join(format!(
-        ".preferences-{}-{}.tmp",
-        std::process::id(),
-        WRITE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-    ));
-    let result = (|| {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options
-            .open(&temporary)
-            .map_err(|error| format!("preference_write_failed: {error}"))?;
-        let data = PreferenceFile {
-            version: 1,
-            values: values.clone(),
-        };
-        serde_json::to_writer_pretty(&mut file, &data)
-            .map_err(|error| format!("preference_serialize_failed: {error}"))?;
-        file.write_all(b"\n")
-            .and_then(|_| file.sync_all())
-            .map_err(|error| format!("preference_sync_failed: {error}"))?;
-        fs::rename(&temporary, path).map_err(|error| format!("preference_replace_failed: {error}"))
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
-}
-
+/// Runs on the main thread, so changes are taken over in the order the windows sent them.
+/// Writing them would stall the pet and happens in the background.
 #[tauri::command]
 pub fn save_preference(
+    app: tauri::AppHandle,
     store: tauri::State<'_, PreferenceStore>,
     key: String,
     value: Option<String>,
 ) -> Result<(), String> {
-    store.save(&key, value)
+    if store.stage(&key, value)? {
+        tauri::async_runtime::spawn_blocking(move || {
+            use tauri::Manager;
+            if let Err(error) = app.state::<PreferenceStore>().flush() {
+                eprintln!("Settings could not be saved: {error}");
+            }
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl PreferenceStore {
+        fn save(&self, key: &str, value: Option<String>) -> Result<(), String> {
+            if self.stage(key, value)? {
+                self.flush()?;
+            }
+            Ok(())
+        }
+    }
 
     fn directory(name: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
@@ -266,5 +286,63 @@ mod tests {
         assert!(!script.contains("secret"));
         assert!(script.contains(r#""wuwatappo-locale":"en""#));
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_failed_write_is_retried_even_for_the_same_value() {
+        let directory = directory("retry");
+        let path = directory.join("preferences.json");
+        let store = PreferenceStore::open(path.clone());
+        // A directory in its place makes the replacement fail.
+        fs::create_dir_all(path.join("occupied")).unwrap();
+        let locale = || Some("zh-tw".to_string());
+        assert!(store.save("wuwatappo-locale", locale()).is_err());
+        assert!(store.initialization_script().contains("zh-tw"));
+        fs::remove_dir_all(&path).unwrap();
+        assert!(store.stage("wuwatappo-locale", locale()).unwrap());
+        store.flush().unwrap();
+        assert!(!store.stage("wuwatappo-locale", locale()).unwrap());
+        assert!(PreferenceStore::open(path)
+            .initialization_script()
+            .contains("zh-tw"));
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn staged_values_share_one_write_and_the_last_one_wins() {
+        let directory = directory("batch");
+        let path = directory.join("preferences.json");
+        let store = PreferenceStore::open(path.clone());
+        for scale in 100..150 {
+            let value = format!("{{\"petScale\":{scale}}}");
+            assert!(store.stage("wuwatappo-settings", Some(value)).unwrap());
+        }
+        assert!(!path.exists(), "staging alone never touches the disk");
+        store.flush().unwrap();
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        store.flush().unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
+        let script = PreferenceStore::open(path).initialization_script();
+        assert!(script.contains("149") && !script.contains("148"));
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn concurrent_saves_end_with_the_last_staged_value() {
+        let directory = directory("concurrent");
+        let path = directory.join("preferences.json");
+        let store = PreferenceStore::open(path.clone());
+        std::thread::scope(|scope| {
+            for index in 0..40 {
+                store
+                    .stage("wuwatappo-locale", Some(format!("locale-{index}")))
+                    .unwrap();
+                scope.spawn(|| store.flush().unwrap());
+            }
+        });
+        assert!(PreferenceStore::open(path)
+            .initialization_script()
+            .contains("locale-39"));
+        let _ = fs::remove_dir_all(directory);
     }
 }

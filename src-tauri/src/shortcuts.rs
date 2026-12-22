@@ -1,3 +1,4 @@
+use crate::atomic_file::{self, Flush};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -235,25 +236,37 @@ fn replace_registered(
     Ok(())
 }
 
-fn load_config(path: &Path) -> Result<Config, String> {
-    let config = match fs::read(path) {
-        Ok(bytes) => {
-            serde_json::from_slice(&bytes).map_err(|error| format!("快捷键配置无效：{error}"))?
-        }
-        Err(error) if error.kind() == ErrorKind::NotFound => Config::default(),
-        Err(error) => return Err(format!("无法读取快捷键配置：{error}")),
-    };
+fn parse_config(bytes: &[u8]) -> Result<Config, String> {
+    let config: Config = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
     config.shortcuts()?;
     Ok(config)
 }
 
+/// Shortcuts are optional, so a damaged file (or one from a newer version) must not keep
+/// the app from starting. It is set aside and the defaults are used.
+fn load_config(path: &Path) -> Config {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            if error.kind() != ErrorKind::NotFound {
+                eprintln!("Saved shortcuts could not be read; using the defaults: {error}");
+            }
+            return Config::default();
+        }
+    };
+    parse_config(&bytes).unwrap_or_else(|error| {
+        eprintln!("Saved shortcuts are invalid; using the defaults: {error}");
+        if let Err(error) = fs::rename(path, path.with_extension("invalid.json")) {
+            eprintln!("The invalid shortcuts could not be set aside: {error}");
+        }
+        Config::default()
+    })
+}
+
 fn save_config(path: &Path, config: &Config) -> Result<(), String> {
-    let parent = path.parent().ok_or("快捷键配置目录不可用")?;
-    fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
     let bytes = serde_json::to_vec(config).map_err(|error| error.to_string())?;
-    fs::write(&temporary, bytes).map_err(|error| error.to_string())?;
-    fs::rename(&temporary, path).map_err(|error| error.to_string())
+    atomic_file::replace(path, &bytes, Flush::Ordered)
+        .map_err(|error| format!("shortcut_{error}"))
 }
 
 #[derive(Clone, Serialize)]
@@ -377,18 +390,17 @@ impl ShortcutStore {
         save_config(&self.path, &Config::default())
     }
 
-
-    pub fn open(path: PathBuf) -> Result<Self, String> {
-        Ok(Self {
+    pub fn open(path: PathBuf) -> Self {
+        Self {
             runtime: Mutex::new(Runtime {
-                config: load_config(&path)?,
+                config: load_config(&path),
                 registered: BTreeMap::new(),
                 pressed: BTreeSet::new(),
                 capture_owner: None,
                 error: None,
             }),
             path,
-        })
+        }
     }
 }
 
@@ -922,21 +934,30 @@ mod tests {
     }
 
     #[test]
-    fn regional_paths_persist_independently_and_corrupt_configs_are_explicit() {
+    fn regional_paths_persist_independently_and_corrupt_configs_are_set_aside() {
         let root = std::env::temp_dir().join(format!("wuwa-shortcuts-{}", std::process::id()));
         let cn = root.join("cn/shortcuts.json");
         let global = root.join("global/shortcuts.json");
-        assert_eq!(load_config(&cn).unwrap(), Config::default());
+        assert_eq!(load_config(&cn), Config::default());
         let mut custom = Config::default();
         custom.toggle_pet = Binding {
             modifiers: 8,
             key: 84,
         };
         save_config(&cn, &custom).unwrap();
-        assert_eq!(load_config(&cn).unwrap(), custom);
-        assert_eq!(load_config(&global).unwrap(), Config::default());
+        assert_eq!(load_config(&cn), custom);
+        assert_eq!(load_config(&global), Config::default());
         fs::write(&cn, b"broken").unwrap();
-        assert!(load_config(&cn).is_err());
+        assert_eq!(load_config(&cn), Config::default());
+        assert!(!cn.exists(), "the damaged file is set aside");
+        let invalid = cn.with_extension("invalid.json");
+        assert!(invalid.exists());
+        // A file from a newer version is not lost either, and saving works again.
+        fs::write(&cn, br#"{"addedLater":{"modifiers":0,"key":0}}"#).unwrap();
+        assert_eq!(load_config(&cn), Config::default());
+        assert!(fs::read_to_string(&invalid).unwrap().contains("addedLater"));
+        save_config(&cn, &custom).unwrap();
+        assert_eq!(load_config(&cn), custom);
         fs::remove_dir_all(root).unwrap();
     }
 }

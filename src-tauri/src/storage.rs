@@ -1,17 +1,8 @@
+use crate::atomic_file::{self, Flush};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::BTreeMap,
-    fs::{self, OpenOptions},
-    io::{self, Write},
-    path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Mutex,
-    },
-};
+use std::{collections::BTreeMap, fs, io, path::PathBuf, sync::Mutex};
 
 pub const MAX_SAFE_COUNT: u64 = 9_007_199_254_740_991;
-static WRITE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CumulativeClickCount {
@@ -84,7 +75,9 @@ impl CounterStore {
             return Ok(());
         }
         entry.key_press = count;
-        self.write(&data)
+        // Saved every few seconds while the user is active; a full drive flush each time
+        // would only protect the last seconds of clicks against a power loss.
+        self.write(&data, Flush::Ordered)
     }
 
     pub fn load_cumulative(&self, environment: &str) -> Result<CumulativeClickCount, String> {
@@ -127,7 +120,7 @@ impl CounterStore {
         }
         entry.cumulative.insert(cuid.to_owned(), count);
         entry.active_cuid = Some(cuid.to_owned());
-        self.write(&data)
+        self.write(&data, Flush::Ordered)
     }
 
     pub fn load_reset_archive(&self, environment: &str, cuid: &str) -> Result<u64, String> {
@@ -182,7 +175,8 @@ impl CounterStore {
             // Guest clicks have no account archive; keep them pending for the next sign-in.
             entry.key_press = entry.key_press.max(local);
         }
-        self.write(&data)
+        // The WebView data is erased next, so this copy must already be on the drive.
+        self.write(&data, Flush::Durable)
     }
 
     fn read(&self) -> Result<CounterData, String> {
@@ -220,49 +214,12 @@ impl CounterStore {
         Ok(data)
     }
 
-    fn write(&self, data: &CounterData) -> Result<(), String> {
-        let directory = self
-            .path
-            .parent()
-            .ok_or("counter_store_directory_missing")?;
-        create_private_directory(directory)
-            .map_err(|error| format!("counter_store_directory_failed: {error}"))?;
-        let temporary = directory.join(format!(
-            ".counters-{}-{}.tmp",
-            std::process::id(),
-            WRITE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        ));
-        let result = (|| {
-            let mut options = OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut file = options
-                .open(&temporary)
-                .map_err(|error| format!("counter_store_write_failed: {error}"))?;
-            let mut encoded = serde_json::to_vec(data)
-                .map_err(|error| format!("counter_store_serialize_failed: {error}"))?;
-            encoded.push(b'\n');
-            file.write_all(&encoded)
-                .and_then(|_| file.sync_all())
-                .map_err(|error| format!("counter_store_sync_failed: {error}"))?;
-            fs::rename(&temporary, &self.path)
-                .map_err(|error| format!("counter_store_replace_failed: {error}"))
-        })();
-        match result {
-            Ok(()) => Ok(()),
-            Err(original) => {
-                if let Err(error) = fs::remove_file(&temporary) {
-                    if error.kind() != io::ErrorKind::NotFound {
-                        return Err(format!("{original}; counter_store_cleanup_failed: {error}"));
-                    }
-                }
-                Err(original)
-            }
-        }
+    fn write(&self, data: &CounterData, flush: Flush) -> Result<(), String> {
+        let mut encoded = serde_json::to_vec(data)
+            .map_err(|error| format!("counter_store_serialize_failed: {error}"))?;
+        encoded.push(b'\n');
+        atomic_file::replace(&self.path, &encoded, flush)
+            .map_err(|error| format!("counter_store_{error}"))
     }
 }
 
@@ -280,17 +237,6 @@ fn validate_count(count: u64) -> Result<(), String> {
     } else {
         Ok(())
     }
-}
-
-fn create_private_directory(path: &Path) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(path)
 }
 
 // Synchronous commands run on the main thread, where a full-flush write would
@@ -443,6 +389,9 @@ pub async fn reset_local_data(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static DIRECTORY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
     struct TestDirectory(PathBuf);
     impl TestDirectory {
@@ -450,7 +399,7 @@ mod tests {
             let path = std::env::temp_dir().join(format!(
                 "wuwatappo-counters-test-{}-{}",
                 std::process::id(),
-                WRITE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+                DIRECTORY_SEQUENCE.fetch_add(1, Ordering::Relaxed)
             ));
             fs::create_dir(&path).unwrap();
             Self(path)

@@ -1,3 +1,4 @@
+mod atomic_file;
 mod auth;
 mod fullscreen;
 mod gamepad;
@@ -313,7 +314,7 @@ pub fn run() {
             ));
             app.manage(shortcuts::ShortcutStore::open(
                 app.path().app_config_dir()?.join("shortcuts.json"),
-            )?);
+            ));
             menu::setup(&handle)?;
             app.manage(system::start_network_monitor(handle.clone())?);
             tauri::WebviewWindowBuilder::new(
@@ -383,6 +384,12 @@ pub fn run() {
                 eprintln!("Game controller shutdown failed: {error}");
             }
             socket::shutdown(app);
+            // A setting saved just before quitting may still be waiting for its turn.
+            if let Some(preferences) = app.try_state::<preferences::PreferenceStore>() {
+                if let Err(error) = preferences.flush() {
+                    eprintln!("Settings could not be saved: {error}");
+                }
+            }
             if let Some(monitor) = app.try_state::<system::SystemMonitor>() {
                 if let Err(error) = monitor.stop() {
                     eprintln!("Network monitor shutdown failed: {error}");

@@ -5563,6 +5563,7 @@ version = "1.0.6"
 dependencies = [
  "block2",
  "futures-util",
+ "libc",
  "objc2",
  "objc2-app-kit",
  "objc2-core-foundation",
