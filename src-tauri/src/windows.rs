@@ -403,6 +403,10 @@ fn build_window(
     .initialization_script(initialize(app, label)?)
     .on_page_load(|window, payload| {
         if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+            if window.label() == "login" {
+                // The new page has no listener yet; it reports readiness again.
+                window.state::<WindowState>().login_ready.store(false, Ordering::Release);
+            }
             crate::socket::close_window(window.app_handle(), window.label());
             if let Err(error) = crate::shortcuts::release_capture(window.app_handle(), window.label()) {
                 eprintln!("Could not restore shortcuts after page reload: {error}");
@@ -528,12 +532,22 @@ fn current_or_primary_monitor(window: &WebviewWindow) -> Result<tauri::Monitor, 
 }
 
 fn center_on_main(app: &AppHandle, window: &WebviewWindow) -> Result<(), String> {
-    let main = main_window(app)?;
-    let monitor = current_or_primary_monitor(&main)?;
     let size = window
         .outer_size()
         .map_err(err)?
         .to_logical::<f64>(window.scale_factor().map_err(err)?);
+    center_size_on_main(app, window, size)
+}
+
+/// Centers a window for a size that was only just requested. AppKit applies a new size
+/// later, so reading it back here would still return the old one.
+fn center_size_on_main(
+    app: &AppHandle,
+    window: &WebviewWindow,
+    size: LogicalSize<f64>,
+) -> Result<(), String> {
+    let main = main_window(app)?;
+    let monitor = current_or_primary_monitor(&main)?;
     let work = monitor.work_area();
     let scale = monitor.scale_factor();
     window
@@ -782,10 +796,12 @@ pub fn dispatch(
             let w = app
                 .get_webview_window("login")
                 .ok_or("Login window is unavailable")?;
-            w.set_size(LogicalSize::new(width, height)).map_err(err)?;
+            // The window has no decorations, so this is also its outer size.
+            let size = LogicalSize::new(width, height);
+            w.set_size(size).map_err(err)?;
             // Official 1.0.4 can ask to leave a login window where the user dragged it.
             if p.get("keepPosition").and_then(Value::as_bool) != Some(true) {
-                center_on_main(app, &w)?;
+                center_size_on_main(app, &w, size)?;
             }
         }
         "raise_panel_window_above_pets" => {
