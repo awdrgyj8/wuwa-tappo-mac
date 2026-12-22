@@ -32,6 +32,7 @@ const PASSTHROUGH_SETTLE: Duration = Duration::from_secs(1);
 const GEOMETRY_SAFETY_REFRESH: Duration = Duration::from_secs(2);
 // Logical pixels around pet/dock content that still count as "near" for input pacing.
 const INTERACTIVE_MARGIN: f64 = 64.;
+const OVERLAY_WINDOW_LEVEL: isize = 21;
 
 pub const COMMANDS: &[&str] = &[
     "apply_main_window_position",
@@ -285,6 +286,19 @@ fn background_policy(label: &str) -> Option<BackgroundThrottlingPolicy> {
     (label == "main").then_some(BackgroundThrottlingPolicy::Disabled)
 }
 
+fn raise_window_level(window: &WebviewWindow) -> Result<(), String> {
+    let target = window.clone();
+    window
+        .run_on_main_thread(move || match target.ns_window() {
+            Ok(ptr) => {
+                let ns_window = unsafe { &*(ptr as *const objc2_app_kit::NSWindow) };
+                ns_window.setLevel(OVERLAY_WINDOW_LEVEL);
+            }
+            Err(error) => eprintln!("Could not raise window level: {error}"),
+        })
+        .map_err(err)
+}
+
 fn build_window(
     app: &AppHandle,
     label: &str,
@@ -325,6 +339,7 @@ fn build_window(
     .build()
     .map_err(err)?;
     window.set_visible_on_all_workspaces(true).map_err(err)?;
+    raise_window_level(&window)?;
     if label == "panel" {
         window
             .set_min_size(Some(LogicalSize::new(1100., 760.)))
@@ -693,7 +708,7 @@ pub fn dispatch(
             let w = app
                 .get_webview_window("panel")
                 .ok_or("Panel window is unavailable")?;
-            w.set_always_on_top(true).map_err(err)?;
+            raise_window_level(&w)?;
             w.set_focus().map_err(err)?;
         }
         "set_panel_window_collapsed" => {
@@ -824,7 +839,12 @@ pub fn dispatch(
                 .get("alwaysOnTop")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
-            main_window(app)?.set_always_on_top(top).map_err(err)?;
+            let main = main_window(app)?;
+            if top {
+                raise_window_level(&main)?;
+            } else {
+                main.set_always_on_top(false).map_err(err)?;
+            }
             // In the original fullscreen shell the Vue dock, not the OS window,
             // applies the selected corner; moving this window would move it twice.
             fullscreen_shell(app)?;
