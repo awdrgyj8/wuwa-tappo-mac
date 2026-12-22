@@ -23,6 +23,8 @@ use tokio_tungstenite::{
 const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Messages are small and interactive; waiting to merge them only adds delay.
+const DISABLE_NAGLE: bool = true;
 
 #[derive(Clone, Default)]
 pub struct SocketState {
@@ -175,7 +177,7 @@ async fn run_connection(
         .max_message_size(Some(MAX_MESSAGE_BYTES))
         .max_frame_size(Some(MAX_MESSAGE_BYTES));
     let result = tokio::select! {
-        result = tokio::time::timeout(CONNECT_TIMEOUT, connect_async_with_config(request, Some(config), false)) => result,
+        result = tokio::time::timeout(CONNECT_TIMEOUT, connect_async_with_config(request, Some(config), DISABLE_NAGLE)) => result,
         command = commands.recv() => {
             if let Some(Command::Send(_, reply)) = command { let _ = reply.send(Err("WebSocket is not open".into())); }
             failed(&events, "WebSocket closed before connecting");
@@ -321,17 +323,15 @@ pub fn native_ws_connect(
     Ok(())
 }
 
-fn sender(
-    window: &WebviewWindow,
-    state: &SocketState,
-    id: &str,
-) -> Result<mpsc::Sender<Command>, String> {
-    let key = caller_key(window, id)?;
+/// Finds an open connection of the calling window. Opening one checked the page, and a
+/// page load closes the window's connections, so its URL is not read again: that would
+/// block on the main thread for every message.
+fn sender(label: &str, state: &SocketState, id: &str) -> Result<mpsc::Sender<Command>, String> {
     state
         .connections
         .lock()
         .map_err(|_| "WebSocket state is unavailable")?
-        .get(&key)
+        .get(&(label.to_owned(), id.to_owned()))
         .map(|connection| connection.commands.clone())
         .ok_or_else(|| "WebSocket is closed".into())
 }
@@ -343,7 +343,7 @@ pub async fn native_ws_send(
     id: String,
     data: SocketData,
 ) -> Result<(), String> {
-    let sender = sender(&window, &state, &id)?;
+    let sender = sender(window.label(), &state, &id)?;
     let message = match data {
         SocketData::Text(value) if value.len() <= MAX_MESSAGE_BYTES => Message::Text(value.into()),
         SocketData::Binary(value) if value.len() <= MAX_MESSAGE_BYTES => {
@@ -378,7 +378,7 @@ pub async fn native_ws_close(
     code: Option<u16>,
     reason: Option<String>,
 ) -> Result<(), String> {
-    let sender = sender(&window, &state, &id)?;
+    let sender = sender(window.label(), &state, &id)?;
     let frame = close_frame(code, reason.unwrap_or_default())?;
     sender
         .send(Command::Close(frame))
@@ -521,7 +521,11 @@ mod tests {
                 },
             );
         }
+        assert!(sender("main", &state, "synthetic").is_ok());
+        assert!(sender("main", &state, "other").is_err());
+        assert!(sender("login", &state, "synthetic").is_err());
         remove_connections(&state, Some("panel"));
+        assert!(sender("panel", &state, "synthetic").is_err());
         assert_eq!(state.connections.lock().unwrap().len(), 1);
         assert!(!handles[0].is_aborted());
         assert!(handles[1].is_aborted());
