@@ -3,6 +3,9 @@
   // 30-minute cooldown ends, then lists the rewards in the native menus.
   const STORAGE_KEY = 'wuwatappo-mac-auto-chest-v1';
   const CHECK_INTERVAL_MS = 15_000;
+  // The page updates its countdown once a second. Opening too early would be rejected
+  // and wait for the retry delay, so leave that update time to arrive.
+  const COOLDOWN_END_MARGIN_MS = 2_000;
   const FIRST_CHECK_DELAY_MS = 3_000;
   const RETRY_BASE_MS = 5 * 60_000;
   const RETRY_MAX_MS = 30 * 60_000;
@@ -194,8 +197,19 @@
     return claimed;
   }
 
+  // Checks right after a cooldown ends instead of at the next regular interval.
+  function nextDelay() {
+    const current = snapshot();
+    const waits = PLACES.map(place => Number(current?.[`${place}Wait`])).filter(ms => Number.isFinite(ms) && ms > 0);
+    return Math.min(CHECK_INTERVAL_MS, ...waits.map(ms => ms + COOLDOWN_END_MARGIN_MS));
+  }
+
   function schedule(delay) {
-    window.setTimeout(() => { check().catch(() => {}); }, delay);
+    window.clearTimeout(timer);
+    timer = window.setTimeout(async () => {
+      try { await check(); } catch {}
+      if (view) schedule(nextDelay());
+    }, delay);
   }
 
   async function listen() {
@@ -232,9 +246,8 @@
       account = undefined;
       listen();
       if (timer === null) {
-        timer = window.setInterval(() => { check().catch(() => {}); }, CHECK_INTERVAL_MS);
         window.addEventListener('pagehide', () => {
-          window.clearInterval(timer);
+          window.clearTimeout(timer);
           timer = null;
           view = null;
         }, { once: true });

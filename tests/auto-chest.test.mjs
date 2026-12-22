@@ -100,8 +100,7 @@ test('prepared resources connect the official chest view and reward names to the
 function webview({ stored } = {}) {
   let now = Date.UTC(2026, 10, 2, 6, 30);
   const storage = new Map(stored === undefined ? [] : [['wuwatappo-mac-auto-chest-v1', stored]]);
-  const invokes = [], listeners = new Map(), timeouts = [], warnings = [];
-  let interval;
+  const invokes = [], listeners = new Map(), timeouts = [], warnings = [], windowListeners = new Map();
   class ClockDate extends Date {
     constructor(...args) { super(...(args.length ? args : [now])); }
     static now() { return now; }
@@ -109,9 +108,8 @@ function webview({ stored } = {}) {
   const window = {
     localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) },
     setTimeout(callback, delay) { timeouts.push({ callback, delay }); return timeouts.length; },
-    setInterval(callback, delay) { assert.equal(delay, 15000); interval = callback; return 1; },
-    clearInterval() { interval = undefined; },
-    addEventListener() {},
+    clearTimeout(id) { if (id) timeouts[id - 1].cleared = true; },
+    addEventListener(name, callback) { windowListeners.set(name, callback); },
     __TAURI__: {
       core: { invoke: async (command, payload) => { invokes.push({ command, payload }); } },
       event: { listen: async (name, callback) => { listeners.set(name, callback); } },
@@ -133,13 +131,58 @@ function webview({ stored } = {}) {
   };
   return {
     controller, view, state, opened, invokes, listeners, timeouts, warnings,
-    get interval() { return interval; },
+    // The one check that is due next, and what happens when its time comes.
+    get scheduled() { return timeouts.filter(item => !item.cleared && !item.fired); },
+    async elapse() {
+      const [next, ...others] = this.scheduled;
+      assert.deepEqual(others, [], 'only one check is ever waiting');
+      next.fired = true;
+      now += next.delay;
+      await next.callback();
+      return next.delay;
+    },
+    leave() { windowListeners.get('pagehide')(); },
     setReward(value) { reward = value; },
     advance(milliseconds) { now += milliseconds; },
     stored: () => JSON.parse(storage.get('wuwatappo-mac-auto-chest-v1') ?? 'null'),
     menus: () => invokes.filter(call => call.command === 'sync_auto_chest_menu').map(call => JSON.parse(JSON.stringify(call.payload))),
   };
 }
+
+test('a chest is opened right after its cooldown instead of at the next interval', async () => {
+  const app = webview();
+  app.setReward({ type: 'emote', name: 'emote_1', rarity: 'rare' });
+  Object.assign(app.state, { clicks: 5000, leftWait: 25 * 60_000, rightWait: 40_000 });
+  app.controller.attach(app.view);
+  assert.equal(await app.elapse(), 3000);
+  let waited = 0;
+  const pass = async () => {
+    const [{ delay }] = app.scheduled;
+    waited += delay;
+    app.state.rightWait = Math.max(0, 40_000 - waited);
+    app.state.right = app.state.rightWait === 0;
+    app.state.leftWait -= delay;
+    await app.elapse();
+  };
+  while (!app.opened.length) await pass();
+  assert.deepEqual(app.opened, ['right']);
+  assert.equal(waited, 42_000, 'two seconds after the countdown ended');
+  await pass();
+  assert.equal(app.scheduled[0].delay, 15_000, 'other changes are still noticed at the regular interval');
+});
+
+test('checks never pile up and stop when the page is left', async () => {
+  const app = webview();
+  app.controller.attach(app.view);
+  app.controller.attach(app.view);
+  await app.elapse();
+  app.listeners.get('mac-auto-chest-toggle')();
+  assert.deepEqual(app.scheduled.map(item => item.delay), [0], 'toggling replaces the waiting check');
+  await app.elapse();
+  assert.equal(app.scheduled.length, 1);
+  app.leave();
+  assert.equal(app.scheduled.length, 0);
+});
 
 test('the shown claim time ignores countdown jitter at a minute boundary', async () => {
   const app = webview();
@@ -164,8 +207,7 @@ test('the shown claim time ignores countdown jitter at a minute boundary', async
 test('the menu explains why nothing is opened yet, and the log records it', async () => {
   const app = webview();
   app.controller.attach(app.view);
-  assert.equal(typeof app.interval, 'function');
-  assert.deepEqual(app.timeouts.map(item => item.delay), [3000]);
+  assert.deepEqual(app.scheduled.map(item => item.delay), [3000]);
   const summary = async () => { assert.equal(await app.controller.check(), false); return app.menus().at(-1).summary; };
   app.state.loggedIn = false;
   assert.equal(await app.controller.check(), false);

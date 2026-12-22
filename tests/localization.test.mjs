@@ -79,7 +79,7 @@ test('Global auto chest menu text uses Traditional Chinese', async () => {
   const window = {
     __WUWATAPPO_PROFILE__: { region: 'GLOBAL' },
     localStorage: (() => { const values = new Map(); return { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value) }; })(),
-    setTimeout() { return 1; }, setInterval() { return 1; }, addEventListener() {},
+    setTimeout() { return 1; }, clearTimeout() {}, addEventListener() {},
     __TAURI__: { core: { invoke: async (command, payload) => { if (command === 'sync_auto_chest_menu') menus.push(JSON.parse(JSON.stringify(payload))); } }, event: { listen: async () => {} } },
   };
   vm.runInNewContext(autoChest, { window, Date, console: { warn() {} } });
