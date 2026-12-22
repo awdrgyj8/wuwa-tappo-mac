@@ -1,6 +1,10 @@
+use block2::RcBlock;
+use objc2::{rc::Retained, runtime::ProtocolObject, MainThreadMarker};
+use objc2_app_kit::{NSMenuDidBeginTrackingNotification, NSMenuDidEndTrackingNotification};
+use objc2_foundation::{NSNotification, NSNotificationCenter, NSObjectProtocol};
 use serde::Deserialize;
 use serde_json::Value;
-use std::sync::Mutex;
+use std::{cell::RefCell, collections::BTreeSet, ptr::NonNull, sync::Mutex, time::Duration};
 use crate::profile::Region;
 use tauri::{
     menu::{CheckMenuItem, Menu, MenuItem, MenuItemKind, PredefinedMenuItem, Submenu},
@@ -14,6 +18,9 @@ const OPACITY_PRESETS: [u32; 5] = [0, 25, 50, 75, 100];
 const AUTO_CHEST_RECORD_PREFIX: &str = "auto-chest-record-";
 const AUTO_CHEST_ENTRY_LIMIT: usize = 5;
 const AUTO_CHEST_TEXT_LIMIT: usize = 120;
+/// AppKit can report the end of tracking before it sends the chosen item's action, so a
+/// waiting rebuild must not release that item yet.
+const MENU_CLOSE_SETTLE: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Deserialize, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
@@ -162,7 +169,42 @@ fn menu_text(value: &str) -> Result<String, String> {
     Ok(text.replace('&', "&&"))
 }
 
+/// Replacing a menu releases the old one, and muda closes a released menu even while the
+/// user has it open. Rebuilds therefore wait until no menu is open.
+#[derive(Debug, Default)]
+struct MenuTracking {
+    /// Identities of the open menus. The next one can open before the last reports closing.
+    open: BTreeSet<usize>,
+    /// The menus changed while one was open.
+    stale: bool,
+}
+
+impl MenuTracking {
+    fn begin(&mut self, menu: usize) {
+        self.open.insert(menu);
+    }
+
+    /// Returns whether a rebuild that waited for the menus to close is now due.
+    fn end(&mut self, menu: usize) -> bool {
+        self.open.remove(&menu);
+        self.stale && self.open.is_empty()
+    }
+
+    /// Returns whether the menus may be replaced now; otherwise the rebuild stays due.
+    fn may_rebuild(&mut self) -> bool {
+        self.stale = !self.open.is_empty();
+        !self.stale
+    }
+}
+
+// Notifications arrive on the main thread, which also owns the observers.
+thread_local! {
+    static TRACKING_OBSERVERS: RefCell<Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>> =
+        const { RefCell::new(Vec::new()) };
+}
+
 struct MenuState {
+    tracking: Mutex<MenuTracking>,
     context: Mutex<Menu<tauri::Wry>>,
     tray: TrayIcon,
     options: Mutex<MenuOptions>,
@@ -505,6 +547,7 @@ pub fn setup(app: &AppHandle) -> Result<(), String> {
     app.set_menu(application_menu(app, &options, None).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
     if !app.manage(MenuState {
+        tracking: Mutex::default(),
         context: Mutex::new(context),
         tray,
         options: Mutex::new(options),
@@ -512,6 +555,7 @@ pub fn setup(app: &AppHandle) -> Result<(), String> {
     }) {
         return Err("native menu already initialized".into());
     }
+    observe_tracking(app)?;
     app.on_menu_event(|app, event| {
         let id = event.id().as_ref();
         if app.get_webview_window("main").is_none() {
@@ -538,6 +582,80 @@ pub fn setup(app: &AppHandle) -> Result<(), String> {
         }
     });
     Ok(())
+}
+
+fn observe_tracking(app: &AppHandle) -> Result<(), String> {
+    MainThreadMarker::new().ok_or("Menu observers must start on the main thread")?;
+    let center = NSNotificationCenter::defaultCenter();
+    let names = unsafe {
+        [
+            (NSMenuDidBeginTrackingNotification, true),
+            (NSMenuDidEndTrackingNotification, false),
+        ]
+    };
+    for (name, opened) in names {
+        let app = app.clone();
+        let handler = RcBlock::new(move |notification: NonNull<NSNotification>| {
+            let Some(menu) = unsafe { notification.as_ref() }.object() else {
+                return;
+            };
+            tracking_changed(&app, Retained::as_ptr(&menu) as usize, opened);
+        });
+        // Without a queue the handler runs while AppKit posts, before any later menu update.
+        let observer = unsafe {
+            center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &handler)
+        };
+        TRACKING_OBSERVERS.with(|observers| observers.borrow_mut().push(observer));
+    }
+    Ok(())
+}
+
+fn tracking_changed(app: &AppHandle, menu: usize, opened: bool) {
+    let Some(state) = app.try_state::<MenuState>() else {
+        return;
+    };
+    let due = match state.tracking.lock() {
+        Ok(mut tracking) if opened => {
+            tracking.begin(menu);
+            false
+        }
+        Ok(mut tracking) => tracking.end(menu),
+        Err(_) => false,
+    };
+    if !due {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(MENU_CLOSE_SETTLE).await;
+        let handle = app.clone();
+        if let Err(error) = app.run_on_main_thread(move || {
+            let state = handle.state::<MenuState>();
+            // A direct update may have rebuilt the menus in the meantime.
+            let stale = state.tracking.lock().is_ok_and(|tracking| tracking.stale);
+            if stale {
+                if let Err(error) = refresh(&handle, &state) {
+                    eprintln!("Could not update the menus after they closed: {error}");
+                }
+            }
+        }) {
+            eprintln!("Could not schedule the menu update: {error}");
+        }
+    });
+}
+
+/// Applies the current options and chest records, or leaves that until the open menu closes.
+fn refresh(app: &AppHandle, state: &MenuState) -> Result<Value, String> {
+    let may_rebuild = state
+        .tracking
+        .lock()
+        .map_err(|_| "native menu state poisoned")?
+        .may_rebuild();
+    if may_rebuild {
+        rebuild(app, state)
+    } else {
+        Ok(Value::Null)
+    }
 }
 
 fn rebuild(app: &AppHandle, state: &MenuState) -> Result<Value, String> {
@@ -586,7 +704,7 @@ pub fn sync(app: &AppHandle, args: &Value) -> Result<Value, String> {
         }
         *current = options;
     }
-    rebuild(app, &state)
+    refresh(app, &state)
 }
 
 pub fn sync_auto_chest(app: &AppHandle, args: &Value) -> Result<Value, String> {
@@ -604,7 +722,7 @@ pub fn sync_auto_chest(app: &AppHandle, args: &Value) -> Result<Value, String> {
         }
         *current = Some(chest);
     }
-    rebuild(app, &state)
+    refresh(app, &state)
 }
 
 pub fn popup(app: &AppHandle, window: &WebviewWindow, x: f64, y: f64) -> Result<Value, String> {
@@ -629,6 +747,49 @@ pub fn popup(app: &AppHandle, window: &WebviewWindow, x: f64, y: f64) -> Result<
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn an_open_menu_is_not_replaced_until_it_closes() {
+        let mut tracking = MenuTracking::default();
+        assert!(tracking.may_rebuild());
+        tracking.begin(1);
+        assert!(!tracking.may_rebuild());
+        assert!(!tracking.may_rebuild());
+        assert!(tracking.end(1), "the waiting rebuild is due once the menu closes");
+        assert!(tracking.may_rebuild());
+        assert!(!tracking.stale);
+    }
+
+    #[test]
+    fn closing_a_menu_without_pending_changes_rebuilds_nothing() {
+        let mut tracking = MenuTracking::default();
+        tracking.begin(1);
+        assert!(!tracking.end(1));
+        assert!(!tracking.end(1), "an unmatched close is ignored");
+    }
+
+    #[test]
+    fn a_menu_reopened_before_the_rebuild_keeps_it_waiting() {
+        let mut tracking = MenuTracking::default();
+        tracking.begin(1);
+        assert!(!tracking.may_rebuild());
+        assert!(tracking.end(1));
+        tracking.begin(2);
+        assert!(!tracking.may_rebuild());
+        assert!(tracking.end(2));
+    }
+
+    #[test]
+    fn overlapping_menus_wait_for_the_last_one() {
+        for (first, last) in [(1, 2), (2, 1)] {
+            let mut tracking = MenuTracking::default();
+            tracking.begin(1);
+            tracking.begin(2);
+            assert!(!tracking.may_rebuild());
+            assert!(!tracking.end(first), "another menu is still open");
+            assert!(tracking.end(last));
+        }
+    }
 
     #[test]
     fn normal_shutdown_actions_preserve_frontend_flush_events() {

@@ -9,6 +9,7 @@
   const MAX_RECORDS = 100;
   const MENU_ENTRIES = 5;
   const ALIVE_LOG_MS = 10 * 60_000;
+  const CLAIM_TIME_JITTER_MS = 5_000;
   const PLACES = ['left', 'right'];
   // Simplified Chinese for the CN app, Traditional Chinese for Global.
   const traditional = window.__WUWATAPPO_PROFILE__?.region === 'GLOBAL';
@@ -25,6 +26,7 @@
   let listening = false;
   let status = null;
   let lastAlive = 0;
+  let nextClaimAt = 0;
   const failures = { left: 0, right: 0 };
   const retryAt = { left: 0, right: 0 };
 
@@ -89,7 +91,11 @@
     if (!ready.length) {
       const waits = PLACES.map(place => Number(current[`${place}Wait`])).filter(ms => Number.isFinite(ms) && ms > 0);
       if (!waits.length) return { key: 'cooldown', text: T('冷却中，结束后自动领取', '冷卻中，結束後自動領取') };
-      const at = clock(now + Math.min(...waits));
+      // The page refreshes its countdown once a second, so the computed end time moves by
+      // a moment. Near a full minute that would flip the shown time and rebuild the menus.
+      const claimAt = now + Math.min(...waits);
+      if (Math.abs(claimAt - nextClaimAt) > CLAIM_TIME_JITTER_MS) nextClaimAt = claimAt;
+      const at = clock(nextClaimAt);
       return { key: 'cooldown', text: T(`冷却中，${at} 后自动领取`, `冷卻中，${at} 自動領取`), detail: `next=${at}` };
     }
     const minimum = Number(current.minimum);

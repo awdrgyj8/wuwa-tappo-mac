@@ -141,6 +141,26 @@ function webview({ stored } = {}) {
   };
 }
 
+test('the shown claim time ignores countdown jitter at a minute boundary', async () => {
+  const app = webview();
+  app.controller.attach(app.view);
+  const claimAt = 20 * 60_000;
+  let elapsed = 0;
+  // The official countdown is up to a second behind the clock the script reads.
+  for (const lag of [0, -400, 300, -900, 0, 700, -100]) {
+    Object.assign(app.state, { leftWait: claimAt - elapsed + lag, rightWait: 25 * 60_000 });
+    await app.controller.check();
+    app.advance(15_000); elapsed += 15_000;
+  }
+  const cooldowns = () => app.menus().map(menu => menu.summary).filter(summary => summary.startsWith('冷却中'));
+  assert.equal(cooldowns().length, 1, 'jitter does not rebuild the native menus');
+  // A real change, such as the server moving the cooldown, is still shown.
+  app.state.leftWait = claimAt - elapsed + 60_000;
+  await app.controller.check();
+  assert.equal(cooldowns().length, 2);
+  assert.notEqual(cooldowns()[0], cooldowns()[1]);
+});
+
 test('the menu explains why nothing is opened yet, and the log records it', async () => {
   const app = webview();
   app.controller.attach(app.view);
