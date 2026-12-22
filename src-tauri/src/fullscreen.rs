@@ -1,11 +1,19 @@
-use objc2::MainThreadMarker;
-use objc2_app_kit::{NSApplication, NSApplicationPresentationOptions, NSWorkspace};
-use objc2_core_foundation::{CFDictionary, CFNumber, CFString, CFType, CGRect};
-use objc2_core_graphics::{
-    kCGNullWindowID, kCGWindowAlpha, kCGWindowBounds, kCGWindowOwnerPID, CGDisplayBounds, CGError,
-    CGGetActiveDisplayList, CGRectMakeWithDictionaryRepresentation, CGWindowListCopyWindowInfo,
-    CGWindowListOption,
+use block2::RcBlock;
+use objc2::{rc::Retained, runtime::ProtocolObject, MainThreadMarker};
+use objc2_app_kit::{
+    NSApplication, NSApplicationDidChangeScreenParametersNotification,
+    NSApplicationPresentationOptions, NSWorkspace, NSWorkspaceActiveSpaceDidChangeNotification,
+    NSWorkspaceDidActivateApplicationNotification, NSWorkspaceScreensDidWakeNotification,
+    NSWorkspaceSessionDidBecomeActiveNotification,
 };
+use objc2_core_foundation::{CFBoolean, CFDictionary, CFNumber, CFString, CFType, CGRect};
+use objc2_core_graphics::{
+    kCGNullWindowID, kCGWindowAlpha, kCGWindowBounds, kCGWindowIsOnscreen, kCGWindowNumber,
+    kCGWindowOwnerPID, CGDisplayBounds, CGError, CGGetActiveDisplayList,
+    CGRectMakeWithDictionaryRepresentation, CGWindowListCopyWindowInfo, CGWindowListOption,
+};
+use objc2_foundation::{NSNotification, NSNotificationCenter, NSObjectProtocol, NSOperationQueue};
+use std::{cell::RefCell, ptr::NonNull, sync::Arc};
 
 #[derive(Clone, Copy)]
 struct WindowMetadata {
@@ -88,6 +96,84 @@ pub fn foreground_application_fullscreen() -> Result<bool, String> {
         ));
     }
     Ok(false)
+}
+
+pub fn window_concealed(window_number: isize) -> Result<bool, String> {
+    let Ok(window_number) = u32::try_from(window_number) else {
+        return Ok(false);
+    };
+    if window_number == kCGNullWindowID {
+        return Ok(false);
+    }
+    let windows = CGWindowListCopyWindowInfo(
+        CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::OptionIncludingWindow,
+        window_number,
+    )
+    .ok_or("Could not read the pet window state")?;
+    let windows = unsafe { windows.cast_unchecked::<CFType>() };
+    let mut entries = Vec::new();
+    for value in windows.iter() {
+        let dictionary = value
+            .downcast_ref::<CFDictionary>()
+            .ok_or("Invalid pet window metadata dictionary")?;
+        let dictionary = unsafe { dictionary.cast_unchecked::<CFString, CFType>() };
+        let Some(number) = dictionary
+            .get(unsafe { kCGWindowNumber })
+            .and_then(|value| value.downcast::<CFNumber>().ok())
+            .and_then(|value| value.as_i64())
+        else {
+            continue;
+        };
+        let on_screen = dictionary
+            .get(unsafe { kCGWindowIsOnscreen })
+            .and_then(|value| value.downcast::<CFBoolean>().ok())
+            .is_some_and(|value| value.value());
+        entries.push((number, on_screen));
+    }
+    Ok(listing_conceals(&entries, i64::from(window_number)))
+}
+
+fn listing_conceals(entries: &[(i64, bool)], window_number: i64) -> bool {
+    !entries
+        .iter()
+        .any(|&(number, on_screen)| number == window_number && on_screen)
+}
+
+pub fn observe_changes(on_change: impl Fn() + Send + Sync + 'static) -> Result<(), String> {
+    MainThreadMarker::new().ok_or("Screen observers must start on the main thread")?;
+    let on_change = Arc::new(on_change);
+    let workspace = NSWorkspace::sharedWorkspace().notificationCenter();
+    let names = unsafe {
+        [
+            (&workspace, NSWorkspaceActiveSpaceDidChangeNotification),
+            (&workspace, NSWorkspaceDidActivateApplicationNotification),
+            (&workspace, NSWorkspaceScreensDidWakeNotification),
+            (&workspace, NSWorkspaceSessionDidBecomeActiveNotification),
+        ]
+    };
+    let default = NSNotificationCenter::defaultCenter();
+    let screens = (&default, unsafe {
+        NSApplicationDidChangeScreenParametersNotification
+    });
+    for (center, name) in names.into_iter().chain([screens]) {
+        let on_change = on_change.clone();
+        let handler = RcBlock::new(move |_: NonNull<NSNotification>| on_change());
+        let observer = unsafe {
+            center.addObserverForName_object_queue_usingBlock(
+                Some(name),
+                None,
+                Some(&NSOperationQueue::mainQueue()),
+                &handler,
+            )
+        };
+        OBSERVERS.with(|observers| observers.borrow_mut().push(observer));
+    }
+    Ok(())
+}
+
+thread_local! {
+    static OBSERVERS: RefCell<Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>> =
+        const { RefCell::new(Vec::new()) };
 }
 
 fn active_display_bounds() -> Result<Vec<CGRect>, String> {
@@ -297,5 +383,14 @@ mod tests {
             7,
             &[]
         ));
+    }
+
+    #[test]
+    fn pet_is_concealed_unless_listed_as_on_screen() {
+        assert!(!listing_conceals(&[(7, true)], 7));
+        assert!(!listing_conceals(&[(3, true), (7, true)], 7));
+        assert!(listing_conceals(&[(7, false)], 7));
+        assert!(listing_conceals(&[(3, true)], 7));
+        assert!(listing_conceals(&[], 7));
     }
 }
