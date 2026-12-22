@@ -1026,7 +1026,9 @@ pub fn setup(app: &AppHandle) -> Result<(), String> {
         eprintln!("Full screen state unavailable: {error}");
     }
     refresh_concealment_settled(app);
-    if cfg!(debug_assertions) && std::env::args().any(|arg| arg == "--inspect") {
+    // Release builds are compiled without web inspector support.
+    #[cfg(debug_assertions)]
+    if std::env::args().any(|arg| arg == "--inspect") {
         w.open_devtools();
     }
     let app_for_input = app.clone();
